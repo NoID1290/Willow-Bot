@@ -345,6 +345,17 @@ class Console:
         except (OSError, ValueError):
             return None
 
+    def _read_finetune_status(self):
+        if not self.log:
+            return None
+        path = self.log.parent / "finetune" / "status.json"
+        if not path.is_file():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
     def write(self, line):
         with LOCK:
             sys.stdout.write(line + self.p.RESET + "\n")
@@ -600,20 +611,39 @@ class Console:
         )
         row_curric = self._hud_row("CURRIC", p.FG_GOLD, curric_body, columns)
 
-        # ── 6. GOAL Row: Active Strategic/Actor Goal + Latest Action ──
-        goal_txt = ((live or {}).get("goal") or self.last_goal or cur.get("objective") or "Exploring & gathering survival essentials").strip()
-        last_act = self.last_action_summary
-        if not last_act and live and live.get("action"):
-            tgt = short_id(live.get("target", ""))
-            last_act = f"{live['action']}" + (f" {tgt}" if tgt else "") + f" ({live.get('source', 'actor')})"
-        if last_act:
-            act_part = f"{sep}{p.FG_MUTED}Last:{bg} {p.FG_GREEN}▸ {last_act}{bg}"
-            goal_max = max(18, (columns - 14) - visible_len(act_part))
-            goal_trimmed = truncate_ansi(goal_txt, goal_max)
-            goal_body = f"{bg}{p.FG_TEXT}{goal_trimmed}{bg}{act_part}"
+        # ── 6. GOAL Row: Active Strategic/Actor Goal + Latest Action (or Sleep-Phase Fine-Tune Status) ──
+        ft = self._read_finetune_status()
+        ft_active = bool(ft and ft.get("state") in ("starting", "running"))
+        if ft_active:
+            ft_phase = ft.get("phase", "train")
+            ft_base = ft.get("trainable_base", "?")
+            ft_step = (
+                f" step {ft['step']}/{ft['total_steps']}"
+                if ft.get("step") is not None and ft.get("total_steps")
+                else ""
+            )
+            ft_loss = f" loss {ft['loss']:.4f}" if isinstance(ft.get("loss"), (int, float)) else ""
+            ft_el = f" ({ft['elapsed_s']}s)" if ft.get("elapsed_s") is not None else ""
+            goal_body = (
+                f"{bg}{p.FG_GOLD_BOLD}SLEEP FINE-TUNE{p.RESET}{bg} "
+                f"{p.FG_VIOLET}[{ft_phase}]{bg} {p.FG_CYAN}{ft_base}{bg}"
+                f"{p.FG_TEXT}{ft_step}{ft_loss}{p.FG_MUTED}{ft_el}{bg}"
+            )
+            row_goal = self._hud_row("TRAIN", p.FG_GOLD_BOLD, goal_body, columns)
         else:
-            goal_body = f"{bg}{p.FG_TEXT}{goal_txt}{bg}"
-        row_goal = self._hud_row("GOAL", p.FG_SKY, goal_body, columns)
+            goal_txt = ((live or {}).get("goal") or self.last_goal or cur.get("objective") or "Exploring & gathering survival essentials").strip()
+            last_act = self.last_action_summary
+            if not last_act and live and live.get("action"):
+                tgt = short_id(live.get("target", ""))
+                last_act = f"{live['action']}" + (f" {tgt}" if tgt else "") + f" ({live.get('source', 'actor')})"
+            if last_act:
+                act_part = f"{sep}{p.FG_MUTED}Last:{bg} {p.FG_GREEN}▸ {last_act}{bg}"
+                goal_max = max(18, (columns - 14) - visible_len(act_part))
+                goal_trimmed = truncate_ansi(goal_txt, goal_max)
+                goal_body = f"{bg}{p.FG_TEXT}{goal_trimmed}{bg}{act_part}"
+            else:
+                goal_body = f"{bg}{p.FG_TEXT}{goal_txt}{bg}"
+            row_goal = self._hud_row("GOAL", p.FG_SKY, goal_body, columns)
 
         # ── 7. Bottom Border aligned with Stream Columns ──
         row_bottom = self._hud_bottom_border(columns)
@@ -937,6 +967,13 @@ class Console:
             msg = f"{p.FG_VIOLET}{prio}{p.RESET} {p.FG_MUTED}· ctx {compact_ctx(ctx)} · max {pred} tok · {kv_badge}"
             right = f"{p.FG_MUTED}TTFT {float(ttft):.0f}ms · {p.FG_TEXT}{float(total_ms) / 1000:.2f}s"
             return self._stream_line(stamp, "VRAM", p.FG_VIOLET, msg, right)
+
+        if body.startswith("[FINETUNE] "):
+            clean = body[len("[FINETUNE] "):]
+            self._dirty = True
+            col = p.FG_RED_BOLD if level in ("ERROR", "CRITICAL") else (p.FG_AMBER if level in ("WARNING", "WARN") else p.FG_GOLD_BOLD)
+            icon = "✗" if level in ("ERROR", "CRITICAL") else ("!" if level in ("WARNING", "WARN") else "◆")
+            return self._stream_line(stamp, "TRAIN", col, f"{col}{icon} {p.FG_TEXT}{clean}")
 
         if body.startswith("[VRAM-OPT] "):
             clean = body[len("[VRAM-OPT] "):]

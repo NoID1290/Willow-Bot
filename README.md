@@ -28,6 +28,11 @@ Communicate through Minecraft chat:
 /brain status
 /brain pause
 /brain resume
+/brain settings
+/brain console
+/brain train status
+/brain train now
+/brain rollback
 /START
 /START gemma4:12b-it-qat
 /STOP
@@ -179,12 +184,14 @@ coordinates fall back to automatic selection and far `goto` targets become
 
 Shows what was detected for each installed model (`<` / `>` to switch) and lets you
 override **context length**, **actor output**, **strategist output**,
-**temperature** and **thinking** (auto/on/off). Blank fields mean auto; the
-right-hand hints show the value in use. Changes are checked against the real
-model before saving. **Save & apply** on the running model restarts only
-Willow's brain process (the player stays connected, the brain memory is kept).
-The model picker also has a **Settings...** button. Overrides are stored per
-model under `modelSettings` in the config.
+**temperature**, **thinking** (`auto`/`on`/`off`), **vision** (`auto`/`on`/`off`),
+and **RAG** (`auto`/`on`/`off`), plus global **World RAG** (`on`/`off`) and opt-in
+**Auto Fine-Tune** (`off`/`on`) toggles so you can choose RAG only, fine-tune only,
+or both. Blank fields mean auto; the right-hand hints show the value in use.
+Changes are checked against the real model before saving. **Save & apply** on the
+running model restarts only Willow's brain process (the player stays connected, the
+brain memory is kept). The model picker also has a **Settings...** button. Overrides
+are stored per model under `modelSettings` in the config.
 
 ### Ollama / Willow console (`/OLLAMA` or `/brain console`)
 
@@ -192,8 +199,10 @@ Opens a terminal window (Konsole on KDE; also gnome-terminal, xterm, kitty, ...)
 running `monitor.py`: a live panel with the Ollama version, loaded models (size,
 % on GPU, context, unload time), Willow's active profile, last prompt/generation
 tokens per second and calls per minute, followed by Willow's colour-coded brain
-log (actor actions, strategist goals, warnings) and Ollama service warnings
-(context shift, truncation, out of memory). It can also be run by hand:
+log (actor actions, strategist goals, sleep-phase `TRAIN` fine-tune progress,
+warnings) and Ollama service warnings (context shift, truncation, out of memory).
+During sleep-phase fine-tuning, the HUD displays active training phase, step, and
+loss from `<world>/localai/finetune/status.json`. It can also be run by hand:
 
 ```bash
 python3 ~/.minecraft/config/localai/runtime/monitor.py --log "$HOME/.minecraft/saves/<world>/localai/brain.log"
@@ -293,7 +302,7 @@ observation/action helpers. The source is parsed and interpreted, **never passed
 to Python `exec` or a shell**. No imports, file/network access, attributes,
 arbitrary functions, or loops are permitted. Programs are limited to 4,096 bytes,
 256 AST nodes and 16 local variables; at most 16 versions are retained. This is reusable game-skill
-code, not unrestricted rewriting of the mod or model-weight training.
+code, not unrestricted rewriting of the mod (separate opt-in weight fine-tuning is described below).
 
 For example, a learned program can inspect `count("#pickaxes")`,
 `nearby("minecraft:stone")`, and `drops("minecraft:cobblestone")`, then choose
@@ -482,8 +491,9 @@ grant items, make Willow invulnerable, or erase the consequences.
 Action feedback includes before/after health, net health lost, final position,
 and the attempted recovery method. These measured outcomes are saved as lessons
 and fed back to the planner. A successful escape can also record damage; a death
-is recorded as a failure. This provides useful experience, not model-weight
-training or a guarantee that every mistake will teach a durable new skill.
+is recorded as a failure. Gameplay logging itself does not update model weights
+live—see the opt-in sleep-phase fine-tuning section below for offline LoRA/QLoRA
+training.
 
 There is no remaining artificial one-second wait between actions. Normal
 inference and survival action time still apply; increasing VRAM allocation by
@@ -573,17 +583,105 @@ relevant part of this memory back to the model:
 of truth. Memory starts accumulating from the first session with this version;
 older lessons and lookup rows are kept.
 
-This is **persistent experience and environment memory**, not neural-network
-training, weight updates, or guaranteed improvement. Back up the whole world
-while it is closed to preserve the player and its brain together.
+Persistent memory itself is **structured experience and environment state**, not live
+weight updates. Back up the whole world while it is closed to preserve the player,
+SQLite brain, and any fine-tune artifacts together.
+
+### Per-world SQLite RAG (`brain/rag.py`)
+
+Instead of stuffing every world note, lesson, or Minecraft rule into every prompt,
+Willow retrieves top-k relevant snippets into `retrieved_knowledge` **strictly inside
+the existing 20,000-byte prompt budget**:
+
+- **Local-only embeddings**: uses Ollama's `/api/embed` exclusively on `127.0.0.1`
+  after verifying the model is installed via `/api/tags`. Automatically prefers
+  compact embedding models (`nomic-embed-text-v2-moe:latest` ~589 MB VRAM,
+  `nomic-embed-text`, `all-minilm`, `mxbai-embed-large`, `qwen3-embedding:0.6b`)
+  and falls back cleanly to stdlib BM25 lexical ranking if no embedding model is
+  installed.
+- **Single database**: stores unit-normalized float32 embeddings in a `rag_chunks`
+  table inside each world's existing `brain.sqlite3` (no second database or native
+  extension required). Deleted notes/lessons, disabled skills, and removed files are
+  purged automatically on sync so stale entries are never returned.
+- **Indexed sources**: `lessons`, `action_lookup` outcomes, `notes`, `discoveries`,
+  active saved `skills`, and curated Markdown/text/JSON Minecraft knowledge guides
+  extracted to `~/.minecraft/config/localai/knowledge/` (`recipes.md`, `mobs.md`,
+  `biomes_and_mining.md`) plus optional per-world `<world>/localai/knowledge/` or
+  custom `knowledgeDir` folders.
+- **Auto-tuned budget**: `brain/modelprofile.py` auto-tunes `rag_top_k` (3–8) and
+  `rag_budget_share` (10%–18% of prompt bytes) per model, with per-model overrides
+  (`rag`, `ragTopK`, `ragBudgetShare`, `ragEmbedModel`) in `modelSettings`.
+- **Advisory only**: retrieved snippets never bypass live observation validation
+  (`validate_action`); measured outcomes remain the source of truth. With RAG off,
+  prompt construction is identical to the pre-RAG baseline with zero embedding calls.
+- **Measured comparison** (`benchmarks/rag_benchmark.py`, saved in
+  `benchmarks/rag-comparison-qwen3.5-4b.json`, `qwen3.5:4b` with `think=off` and
+  `nomic-embed-text-v2-moe:latest`): in a 6-case suite with mature-world filler
+  history, RAG OFF scored 3/6 passed (6/6 valid, max 12,553 B, 1.77 s warm) vs
+  RAG ON 4/6 passed (6/6 valid, max 14,215 B, 1.61 s warm), recovering older
+  world-specific hazard notes that had scrolled out of the recency window.
+
+### Opt-in sleep-phase fine-tuning with Unsloth (`brain/finetune/`)
+
+Willow includes an **experimental, strictly opt-in** (`"autoFineTune": false` by
+default) self-fine-tuning pipeline powered by the local **Unsloth CLI**
+(`~/.local/bin/unsloth`, verified with `unsloth 2026.11.11` from Unsloth Studio).
+You can run **RAG only**, **fine-tune only**, or **both** via `config.json` or the
+settings screen (`O`).
+
+- **12 GB VRAM hard constraint & sleep-phase isolation**: Minecraft, Ollama, and
+  Unsloth share the same 12 GB GPU (~11.6 GiB usable on RTX 4070 Ti). Training
+  **never runs during gameplay**. Before starting, `brain/finetune/runner.py`
+  refuses to run if a gameplay `brain` server is responding, unloads all Ollama
+  models and verifies `/api/ps` is empty, checks `nvidia-smi` free VRAM, and
+  enforces `fineTuneMaxDiskMb` (default 8192 MiB). `/START` also refuses to launch
+  Willow while a training job holds the GPU.
+- **Trainable base models for 12 GB VRAM**:
+  - `gemma4:12b-it-qat` / `gemma4:12b`: **cannot be QLoRA-trained in 12 GB VRAM**
+    (and QAT GGUF builds are inference-only). Auto-maps to `unsloth/gemma-4-E4B-it`
+    (4-bit QLoRA, `lora_r=8`, frozen vision layers, ~10.5 GB VRAM) or override to
+    `unsloth/gemma-4-E2B-it` (~8 GB VRAM) via `fineTuneBaseModel`.
+  - `qwen3.5:4b` / `qwen3.5:9b-q4_K_M`: auto-maps to `unsloth/Qwen3.5-4B` using
+    **bf16 LoRA (`load_in_4bit=false`, ~10 GB VRAM)** per Unsloth's warning against
+    4-bit QLoRA on Qwen 3.5 GatedDeltaNet layers; 9B LoRA (~22 GB) does not fit in
+    12 GB.
+  - `lfm3:*` → `LiquidAI/LFM3-Omni-2B` (4-bit QLoRA, `all-linear`); `lfm2*` →
+    `unsloth/LFM2-1.2B`.
+- **Rejection-sampled dataset (`brain/finetune/dataset.py`)**: converts
+  `brain.sqlite3` decisions + measured outcomes into Unsloth `conversational` SFT
+  JSONL matching Willow's exact actor JSON schema (`validate_decision` verified on
+  every assistant turn). Drops failures, interrupted turns, damage/health loss,
+  idle waits, zero-progress mines, and stuck loops; deduplicates and caps size.
+  Optionally emits same-situation preference pairs (`dpo.jsonl`, experimental).
+- **Safe Ollama deploy & promotion gate**: exports merged GGUF (`q4_k_m`) via
+  `unsloth export`, creates a versioned `willow-<world>-vN` tag in local Ollama
+  preserving the base model's sampling parameters (using `ollama create` CLI or
+  loopback `/api/blobs` + `/api/create` HTTP API), and **never overwrites or deletes
+  base models**. Before promoting, `brain/finetune/gate.py` benchmarks both the
+  current model and candidate plus a live-brain smoke test (`modelprofile.py`
+  auto-profiles `willow-<world>-vN` via `/api/show`), promoting **only** when the
+  candidate beats the current model on validity and success without regressing
+  validity. All runs, Modelfiles, `eval.json`, and `registry.json` live under
+  `<world>/localai/finetune/`.
+- **Commands & rollback**:
+  - `/brain train status` — shows verified SFT/DPO counts, disk usage, active model, and last run status.
+  - `/brain train now` — stops Willow, unloads Ollama VRAM, and runs sleep-phase training (progress streams to Konsole `monitor.py`).
+  - `/brain rollback` — one-command rollback to the previous active model while preserving all versions.
+  - Automatic sleep-phase triggers require both `"autoFineTune": true` and `"fineTuneSchedule": "on_stop"` or `"on_quit"` (default `"manual"`).
+- **Limits (experimental)**: requires enough real verified gameplay episodes
+  (`fineTuneMinDataset`, default 50) and cached/downloaded HuggingFace base weights
+  for the trainable base; improvement is not guaranteed (rejected candidates stay
+  inactive and are never promoted).
 
 Startup prompts live in `brain/server.py` (`SYSTEM` and `PLAN_SYSTEM`).
 Primitive game actions live in `src/main/java/local/minecraft/ai/Actions.java`;
-the restricted skill interpreter lives in `brain/skills.py`, and observed lookup
-learning lives in `brain/experience.py`. Adding new primitive
-capabilities still requires reviewed code and a rebuild. The model can write
-restricted skill programs, not arbitrary Python or shell commands. All packaged
-Python modules (including `memory.py`, `modelprofile.py` and `monitor.py`) are extracted to `~/.minecraft/config/localai/runtime/` on startup.
+the restricted skill interpreter lives in `brain/skills/`, RAG lives in `brain/rag.py`,
+fine-tuning lives in `brain/finetune/`, and observed lookup learning lives in
+`brain/experience.py`. Adding new primitive capabilities still requires reviewed code
+and a rebuild. The model can write restricted skill programs, not arbitrary Python or
+shell commands. All packaged Python modules (including `rag.py`, `finetune/*.py`,
+`memory.py`, `modelprofile.py` and `monitor.py`) are extracted to
+`~/.minecraft/config/localai/runtime/` on startup.
 
 ## Configuration
 
@@ -600,6 +698,15 @@ On first world startup the mod creates:
   "chooseModelOnStart": true,
   "cinematicCamera": true,
   "stopOllamaOnExit": true,
+  "ragEnabled": true,
+  "ragEmbedModel": "",
+  "knowledgeDir": "",
+  "autoFineTune": false,
+  "fineTuneBaseModel": "",
+  "fineTuneMinDataset": 50,
+  "fineTuneMaxDiskMb": 8192,
+  "fineTuneSchedule": "manual",
+  "fineTuneDpo": false,
   "modelSettings": {
     "gemma4:12b-it-qat": {
       "contextLength": 16384,
@@ -608,6 +715,7 @@ On first world startup the mod creates:
       "temperature": 0.2,
       "strategistTemperature": 0.3,
       "think": "auto",
+      "rag": "auto",
       "roles": {
         "actor": { "think": "off", "num_predict": 1024 },
         "strategist": { "think": "on", "num_predict": 2048, "temperature": 0.3 }

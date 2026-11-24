@@ -114,7 +114,14 @@ final class BrainBridge implements AutoCloseable {
             "skills/legacy_skills.py",
             "skills/skill_store.py",
             "skills/critic.py",
-            "skills/code_agent.py"
+            "skills/code_agent.py",
+            "finetune/__init__.py",
+            "finetune/config.py",
+            "finetune/dataset.py",
+            "finetune/deploy.py",
+            "finetune/gate.py",
+            "finetune/runner.py",
+            "finetune/cli.py"
     };
 
     private static final String[] STARTER_KNOWLEDGE = new String[]{

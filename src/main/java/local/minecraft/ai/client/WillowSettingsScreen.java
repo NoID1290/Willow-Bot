@@ -24,6 +24,8 @@ public final class WillowSettingsScreen extends Screen {
     private List<String> models = List.of();
     private String model;
     private ModelSettings settings;
+    private boolean globalRagEnabled;
+    private boolean autoFineTune;
     private JsonObject profile;
     private String message = "Reading installed models from Ollama...";
     private boolean busy;
@@ -39,6 +41,8 @@ public final class WillowSettingsScreen extends Screen {
         this.parent = parent;
         this.model = model;
         this.settings = LocalAiMod.instance().modelSettings(model);
+        this.globalRagEnabled = LocalAiMod.instance().ragEnabled();
+        this.autoFineTune = LocalAiMod.instance().autoFineTune();
     }
 
     String model() { return model; }
@@ -135,9 +139,23 @@ public final class WillowSettingsScreen extends Screen {
         }).bounds(center + 143, y + 88, 67, 20).build());
         ragBtn.setTooltip(Tooltip.create(Component.literal(
                 "auto/on: retrieve relevant world memory and Minecraft knowledge inside the prompt budget. off: disable RAG.")));
+        var ftBtn = addRenderableWidget(Button.builder(
+                Component.literal("Auto Fine-Tune: " + (autoFineTune ? "on" : "off")), b -> {
+                    autoFineTune = !autoFineTune;
+                    rebuild();
+                }).bounds(center + 5, y + 111, 125, 18).build());
+        ftBtn.setTooltip(Tooltip.create(Component.literal(
+                "Opt-in Unsloth sleep-phase fine-tuning (off by default). Only runs when Willow and Ollama are unloaded.")));
+        var globalRagBtn = addRenderableWidget(Button.builder(
+                Component.literal("World RAG: " + (globalRagEnabled ? "on" : "off")), b -> {
+                    globalRagEnabled = !globalRagEnabled;
+                    rebuild();
+                }).bounds(center + 134, y + 111, 76, 18).build());
+        globalRagBtn.setTooltip(Tooltip.create(Component.literal(
+                "Global RAG toggle in config.json (lets you choose RAG-only, fine-tune-only, or both).")));
         for (var box : List.of(context, actor, plan, temperature)) box.setResponder(value -> previewSoon());
 
-        int buttons = y + 156;
+        int buttons = y + 158;
         addRenderableWidget(Button.builder(Component.literal("Reset to auto"), b -> {
             settings = new ModelSettings();
             context = actor = plan = temperature = null;
@@ -155,7 +173,7 @@ public final class WillowSettingsScreen extends Screen {
     }
 
     private int top() {
-        return Math.max(22, Math.min(height / 2 - 118, height - 232));
+        return Math.max(18, Math.min(height / 2 - 120, height - 238));
     }
 
     private void cycle(int direction) {
@@ -242,7 +260,8 @@ public final class WillowSettingsScreen extends Screen {
         String wanted = model;
         // Check against the real model first so an impossible combination is never saved.
         ModelProfiles.describe(wanted, parsed)
-                .thenCompose(json -> LocalAiMod.instance().saveModelSettings(server, wanted, parsed))
+                .thenCompose(json -> LocalAiMod.instance().saveGlobalOptions(server, globalRagEnabled, autoFineTune)
+                        .thenCompose(ignored -> LocalAiMod.instance().saveModelSettings(server, wanted, parsed)))
                 .whenComplete((result, error) -> minecraft.execute(() -> {
                     busy = false;
                     message = error != null ? "Not saved: " + LocalAiMod.rootMessage(error) : result;
@@ -305,7 +324,7 @@ public final class WillowSettingsScreen extends Screen {
             graphics.text(font, labels[i], center + 5, y + 5 + i * 22, 0xFFFFFFFF, true);
             if (!autos[i].isEmpty()) graphics.text(font, "§7" + autos[i], center + 165, y + 5 + i * 22, 0xFFAAAAAA, true);
         }
-        graphics.textWithWordWrap(font, Component.literal(message), center - 210, y + 126, 420, 0xFFDDDDDD);
+        graphics.textWithWordWrap(font, Component.literal(message), center - 210, y + 133, 420, 0xFFDDDDDD);
     }
 
     @Override

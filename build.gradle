@@ -74,6 +74,7 @@ processResources {
         include 'curriculum/*.py', 'curriculum/*.json'
         include 'execution/*.py'
         include 'skills/*.py'
+        include 'finetune/*.py'
         into 'localai/brain'
     }
     inputs.property 'version', project.version

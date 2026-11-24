@@ -2473,12 +2473,25 @@ class Brain:
                 decision["say"] = speech
                 self.last_speech, self.last_speech_time = speech, time.monotonic()
         decision_id = str(uuid.uuid4())
+        actor_prompt_snapshot = ""
+        if messages and isinstance(messages[-1], dict):
+            actor_prompt_snapshot = str(messages[-1].get("content", ""))[:6000]
+        actor_decision_snapshot = compact({
+            k: decision[k]
+            for k in ("action", "target", "x", "y", "z", "goal", "say", "memory", "waypoint", "plan")
+            if k in decision
+        })
         with self.db:
             self.db.execute("INSERT INTO decisions VALUES (?,?,?,?,?,?,NULL)",
                             (decision_id, time.time(), decision["action"], stored_target(decision),
                              decision["goal"], decision["memory"]))
             self.db.execute("INSERT OR REPLACE INTO state VALUES ('goal',?)", (decision["goal"],))
-            self.experience.remember(decision_id, observation)
+            self.experience.remember(
+                decision_id,
+                observation,
+                prompt_json=actor_prompt_snapshot,
+                decision_json=actor_decision_snapshot,
+            )
             self.db.execute(
                 "DELETE FROM decisions WHERE id NOT IN "
                 "(SELECT id FROM decisions ORDER BY created DESC LIMIT ?)",

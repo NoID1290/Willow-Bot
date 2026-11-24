@@ -34,11 +34,25 @@ class Experience:
                damage REAL DEFAULT 0, last_detail TEXT, last_delta TEXT, updated REAL, blocked_until REAL DEFAULT 0,
                PRIMARY KEY(situation,action,target));
         """)
+        cols = {row[1] for row in db.execute("PRAGMA table_info(decision_context)").fetchall()}
+        if "prompt_json" not in cols:
+            db.execute("ALTER TABLE decision_context ADD COLUMN prompt_json TEXT DEFAULT ''")
+        if "decision_json" not in cols:
+            db.execute("ALTER TABLE decision_context ADD COLUMN decision_json TEXT DEFAULT ''")
 
-    def remember(self, decision_id, observation):
-        self.db.execute("INSERT INTO decision_context VALUES (?,?,?,?)",
-                        (decision_id, situation(observation), json.dumps(inventory(observation)),
-                         json.dumps(observation.get("position", [0, 0, 0]))))
+    def remember(self, decision_id, observation, prompt_json="", decision_json=""):
+        self.db.execute(
+            "INSERT INTO decision_context (id, situation, inventory, position, prompt_json, decision_json) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                decision_id,
+                situation(observation),
+                json.dumps(inventory(observation)),
+                json.dumps(observation.get("position", [0, 0, 0])),
+                (prompt_json or "")[:8192],
+                (decision_json or "")[:4096],
+            ),
+        )
         self.db.execute("DELETE FROM decision_context WHERE id NOT IN (SELECT id FROM decisions)")
 
     def learn(self, decision_id, action, target, observation):

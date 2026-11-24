@@ -68,6 +68,7 @@ public final class LocalAiMod implements ModInitializer {
     private long lifecycle;
     private boolean starting;
     private final CameraDirector director = new CameraDirector();
+    private final FineTuneManager fineTune = new FineTuneManager();
 
     static final class Config {
         boolean enabled = true;
@@ -80,6 +81,12 @@ public final class LocalAiMod implements ModInitializer {
         boolean ragEnabled = true;
         String ragEmbedModel = "";
         String knowledgeDir = "";
+        boolean autoFineTune = false;
+        String fineTuneBaseModel = "";
+        int fineTuneMinDataset = 50;
+        int fineTuneMaxDiskMb = 8192;
+        String fineTuneSchedule = "manual";
+        boolean fineTuneDpo = false;
         java.util.concurrent.ConcurrentSkipListMap<String, ModelSettings> modelSettings =
                 new java.util.concurrent.ConcurrentSkipListMap<>();
     }
@@ -174,6 +181,10 @@ public final class LocalAiMod implements ModInitializer {
                         .then(Commands.literal("model").executes(context -> requestStart(context.getSource())))
                         .then(Commands.literal("console").executes(context -> consoleCommand(context.getSource())))
                         .then(Commands.literal("settings").executes(context -> settingsCommand(context.getSource())))
+                        .then(Commands.literal("train")
+                                .then(Commands.literal("status").executes(context -> trainStatusCommand(context.getSource())))
+                                .then(Commands.literal("now").executes(context -> trainNowCommand(context.getSource()))))
+                        .then(Commands.literal("rollback").executes(context -> rollbackCommand(context.getSource())))
                         .then(Commands.literal("camera")
                                 .then(Commands.literal("on").executes(context -> cameraCommand(context.getSource(), true)))
                                 .then(Commands.literal("off").executes(context -> cameraCommand(context.getSource(), false))))
@@ -287,7 +298,19 @@ public final class LocalAiMod implements ModInitializer {
             if (config == null || config.model == null || config.model.isBlank()
                     || config.model.contains("cloud") || config.thinkIntervalTicks < 0
                     || config.thinkIntervalTicks > 1200) throw new IOException("Invalid localai/config.json");
+            if (config.fineTuneMinDataset < 1) config.fineTuneMinDataset = 50;
+            if (config.fineTuneMaxDiskMb < 512) config.fineTuneMaxDiskMb = 8192;
+            if (config.fineTuneSchedule == null || (!config.fineTuneSchedule.equals("manual")
+                    && !config.fineTuneSchedule.equals("on_stop")
+                    && !config.fineTuneSchedule.equals("on_quit"))) {
+                config.fineTuneSchedule = "manual";
+            }
             selectedModel = config.model;
+            if (config.autoFineTune) {
+                Path worldDir = server.getWorldPath(LevelResource.ROOT).resolve("localai");
+                String promoted = FineTuneManager.readPromotedModel(worldDir);
+                if (!promoted.isEmpty()) selectedModel = promoted;
+            }
             if (config.modelSettings == null) config.modelSettings = new java.util.concurrent.ConcurrentSkipListMap<>();
             config.modelSettings.values().removeIf(java.util.Objects::isNull);
             for (var entry : config.modelSettings.entrySet()) {
@@ -357,6 +380,11 @@ public final class LocalAiMod implements ModInitializer {
         current.execute(() -> {
             if (server != current || config == null || (current.isDedicatedServer() && !config.allowDedicatedServer)) {
                 result.completeExceptionally(new IllegalStateException("Willow is unavailable or dedicated-server use is disabled"));
+                return;
+            }
+            if (fineTune.isRunning()) {
+                result.completeExceptionally(new IllegalStateException(
+                        "Sleep-phase fine-tuning is currently using the GPU. Wait until it finishes (/brain train status)."));
                 return;
             }
             if (bridge != null || starting || !OllamaModels.validName(model)) {
@@ -446,9 +474,161 @@ public final class LocalAiMod implements ModInitializer {
     }
 
     private int stopCommand(net.minecraft.commands.CommandSourceStack source) {
+        MinecraftServer current = source.getServer();
+        String activeBeforeStop = selectedModel;
         stopAi("Willow stopped. Use /START to choose a model and reconnect.");
         source.sendSuccess(() -> Component.literal(status), false);
+        if (config != null && config.autoFineTune && "on_stop".equals(config.fineTuneSchedule) && !fineTune.isRunning()) {
+            launchSleepFineTune(current, activeBeforeStop, source, false);
+        }
         return 1;
+    }
+
+    private int trainStatusCommand(net.minecraft.commands.CommandSourceStack source) {
+        MinecraftServer current = source.getServer();
+        if (current == null || config == null) {
+            source.sendFailure(Component.literal("Willow's controller is unavailable."));
+            return 0;
+        }
+        Path runtimeDir = FabricLoader.getInstance().getConfigDir().resolve("localai/runtime");
+        Path worldDir = current.getWorldPath(LevelResource.ROOT).resolve("localai");
+        fineTune.status(runtimeDir, worldDir, config.fineTuneMinDataset).whenComplete((msg, err) -> current.execute(() -> {
+            if (err != null) source.sendFailure(Component.literal("Fine-tune status failed: " + rootMessage(err)));
+            else source.sendSuccess(() -> Component.literal(msg), false);
+        }));
+        return 1;
+    }
+
+    private int trainNowCommand(net.minecraft.commands.CommandSourceStack source) {
+        MinecraftServer current = source.getServer();
+        if (current == null || config == null) {
+            source.sendFailure(Component.literal("Willow's controller is unavailable."));
+            return 0;
+        }
+        if (fineTune.isRunning()) {
+            source.sendFailure(Component.literal("Sleep-phase fine-tuning is already running. Use /brain train status."));
+            return 0;
+        }
+        String activeModel = selectedModel != null && !selectedModel.isBlank() ? selectedModel : config.model;
+        if (bridge != null || starting || player != null) {
+            stopAi("Willow stopped for sleep-phase fine-tuning.");
+        }
+        launchSleepFineTune(current, activeModel, source, false);
+        return 1;
+    }
+
+    private void launchSleepFineTune(MinecraftServer current, String activeModel,
+                                     CommandSourceStack source, boolean detached) {
+        Path runtimeDir = FabricLoader.getInstance().getConfigDir().resolve("localai/runtime");
+        Path worldDir = current.getWorldPath(LevelResource.ROOT).resolve("localai");
+        status = "Sleep-phase fine-tuning started for " + activeModel + " (GPU reserved; see Konsole)";
+        if (source != null) {
+            source.sendSuccess(() -> Component.literal(
+                    "Starting sleep-phase fine-tuning (Willow stopped, unloading Ollama VRAM). Watch progress in Konsole or /brain train status."), false);
+        }
+        fineTune.startSleepTraining(
+                runtimeDir,
+                worldDir,
+                activeModel,
+                config.fineTuneBaseModel,
+                config.fineTuneMinDataset,
+                config.fineTuneMaxDiskMb,
+                config.fineTuneDpo,
+                detached
+        ).whenComplete((res, err) -> {
+            if (detached) return;
+            current.execute(() -> {
+                if (server != current) return;
+                if (err != null) {
+                    String msg = "Fine-tune error: " + rootMessage(err);
+                    status = msg;
+                    if (source != null) source.sendFailure(Component.literal(msg));
+                    return;
+                }
+                boolean ok = res.has("ok") && res.get("ok").getAsBoolean();
+                boolean promoted = res.has("promoted") && res.get("promoted").getAsBoolean();
+                String state = res.has("state") ? res.get("state").getAsString() : "done";
+                if (promoted && res.has("active_model")) {
+                    String nextModel = res.get("active_model").getAsString();
+                    selectedModel = nextModel;
+                    config.model = nextModel;
+                    try { saveConfig(); } catch (IOException ignored) {}
+                    String reason = res.has("reason") ? res.get("reason").getAsString() : "Promoted";
+                    status = "Fine-tune promoted " + nextModel + " (" + reason + "). Use /START to resume.";
+                    current.getPlayerList().broadcastSystemMessage(Component.literal(status), false);
+                } else if (ok) {
+                    String reason = res.has("reason") ? res.get("reason").getAsString() : state;
+                    status = "Fine-tune finished (" + state + "): " + reason;
+                    current.getPlayerList().broadcastSystemMessage(Component.literal(status), false);
+                } else {
+                    String detail = res.has("error") ? res.get("error").getAsString() : state;
+                    status = "Fine-tune " + state + ": " + detail;
+                    if (source != null) source.sendFailure(Component.literal(status));
+                }
+            });
+        });
+    }
+
+    private int rollbackCommand(net.minecraft.commands.CommandSourceStack source) {
+        MinecraftServer current = source.getServer();
+        if (current == null || config == null) {
+            source.sendFailure(Component.literal("Willow's controller is unavailable."));
+            return 0;
+        }
+        if (fineTune.isRunning()) {
+            source.sendFailure(Component.literal("Cannot roll back while sleep-phase fine-tuning is running."));
+            return 0;
+        }
+        if (bridge != null || starting || player != null) {
+            stopAi("Willow stopped for model rollback.");
+        }
+        Path runtimeDir = FabricLoader.getInstance().getConfigDir().resolve("localai/runtime");
+        Path worldDir = current.getWorldPath(LevelResource.ROOT).resolve("localai");
+        fineTune.rollback(runtimeDir, worldDir).whenComplete((res, err) -> current.execute(() -> {
+            if (server != current) return;
+            if (err != null) {
+                source.sendFailure(Component.literal("Rollback failed: " + rootMessage(err)));
+                return;
+            }
+            boolean ok = res.has("ok") && res.get("ok").getAsBoolean();
+            String msg = res.has("message") ? res.get("message").getAsString() : "Rollback complete.";
+            if (ok && res.has("active_model") && !res.get("active_model").getAsString().isBlank()) {
+                String restored = res.get("active_model").getAsString();
+                selectedModel = restored;
+                config.model = restored;
+                try { saveConfig(); } catch (IOException ignored) {}
+                status = msg + " Use /START to run " + restored + ".";
+                source.sendSuccess(() -> Component.literal(status), false);
+            } else {
+                source.sendFailure(Component.literal(msg));
+            }
+        }));
+        return 1;
+    }
+
+    public boolean ragEnabled() { return config == null || config.ragEnabled; }
+    public boolean autoFineTune() { return config != null && config.autoFineTune; }
+    public String fineTuneSchedule() { return config == null ? "manual" : config.fineTuneSchedule; }
+
+    public CompletableFuture<String> saveGlobalOptions(MinecraftServer current, boolean ragEnabled, boolean autoFineTune) {
+        var result = new CompletableFuture<String>();
+        current.execute(() -> {
+            try {
+                if (server != current || config == null) throw new IllegalStateException("World is not running");
+                boolean ragChanged = config.ragEnabled != ragEnabled;
+                config.ragEnabled = ragEnabled;
+                config.autoFineTune = autoFineTune;
+                saveConfig();
+                if (ragChanged && bridge != null) {
+                    restartBrain();
+                }
+                result.complete("Saved global RAG (" + (ragEnabled ? "on" : "off")
+                        + ") and Auto Fine-Tune (" + (autoFineTune ? "on" : "off") + ").");
+            } catch (IOException | RuntimeException e) {
+                result.completeExceptionally(e);
+            }
+        });
+        return result;
     }
 
     private int consoleCommand(net.minecraft.commands.CommandSourceStack source) {
@@ -774,7 +954,13 @@ public final class LocalAiMod implements ModInitializer {
     }
 
     private void shutdown() {
+        MinecraftServer closingServer = server;
+        String activeBeforeClose = selectedModel;
         stopAi("World closing");
+        if (closingServer != null && config != null && config.autoFineTune
+                && "on_quit".equals(config.fineTuneSchedule) && !fineTune.isRunning()) {
+            launchSleepFineTune(closingServer, activeBeforeClose, null, true);
+        }
         server = null;
         status = "Not in a world";
     }
