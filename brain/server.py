@@ -33,6 +33,7 @@ from skills import (
 from experience import Experience, inventory
 from memory import Memory
 import modelprofile
+from rag import WorldRAG
 from modelprofile import (
     DECISION_LIMITS,
     DEFAULT_ACTOR_TIMEOUT as ACTOR_TIMEOUT,
@@ -102,7 +103,7 @@ SURVIVAL RULES:
 4. Caves, pits, tunnels & bridges: blocked_actions failed twice here—change target, move to terrain.exits, or alter conditions. If stuck in a cave/hole/pit, use pillar (places a block under your feet to get higher), tunnel (dig 1x2 path forward), bridge (place horizontal path across gaps/water), or escape (may take fall damage or break the block supporting you).
 5. Stockpile & full inventory: stop mining bulk stone/dirt once milestones.enough_building_blocks lists it (those items are ENOUGH; never gather more) or milestones.inventory_free_slots == 0. Use chest to store excess items or retrieve supplies. Collect needed item drops with pickup only when entities contains item drops.
 6. Action semantics: mine (block ID + observed x/y/z or 0,0,0; logs by hand, stone needs pickaxe; blocks with reachable=false have no standing spot—tunnel toward them instead); craft (exact ID from craftable); smelt (item ID from smeltable); chest (item ID or ""); sleep (use/place bed at night); trade (villager trade item or ""); boat (use/place boat on water); shelter (build protective walls/roof); portal (light/enter portal); place (ID from placeable at exact crafting.placement_sites x/y/z); goto (walk to x/y/z or head toward far global waypoints); run/sprint (fast move, needs food > 6); tunnel (dig a 1x2 passage toward x/y/z; a y below your position digs a safe staircase DOWN—the normal way to reach stone when none is reachable); attack (numeric non-player entity ID). Do not put explore or wait in plan: they need a fresh look each time.
-7. Chat & permanent memory: if chat is nonempty, ALWAYS reply briefly in say and adopt reasonable requests; otherwise state brief sensory/action observations in say. Save new durable facts in memory (shown in my_notes) and named locations (home, base, table, cave, iron) in waypoint. Return JSON only."""
+7. Chat & permanent memory: if chat is nonempty, ALWAYS reply briefly in say and adopt reasonable requests; otherwise state brief sensory/action observations in say. Save new durable facts in memory (shown in my_notes) and named locations (home, base, table, cave, iron) in waypoint. Any retrieved_knowledge snippets are advisory tips only—always verify against current inventory, craftable, nearby_blocks, and blocked_actions. Return JSON only."""
 
 PLAN_SCHEMA = {
     "type": "object",
@@ -869,10 +870,18 @@ def _scaled_count(base, scale, low=0, high=32):
 
 
 class Brain:
-    def __init__(self, database, model=MODEL, ollama="http://127.0.0.1:11434", planning=True, settings=None):
+    def __init__(self, database, model=MODEL, ollama="http://127.0.0.1:11434", planning=True, settings=None,
+                 rag_enabled=None, knowledge_dirs=None, rag_embed_model=""):
         self.model = model
         self.ollama = ollama
         self.settings = modelprofile.validate_settings(settings)
+        self._rag_enabled_override = rag_enabled
+        self._rag_embed_model_override = (rag_embed_model or "").strip()
+        self._knowledge_dirs = [Path(d) for d in (knowledge_dirs or []) if d]
+        if str(database) != ":memory:":
+            world_knowledge = Path(database).parent / "knowledge"
+            if world_knowledge.is_dir() and world_knowledge not in self._knowledge_dirs:
+                self._knowledge_dirs.append(world_knowledge)
         self.profile = None
         self.profile_path = Path(database).parent / "model-profile.json"
         self.status_path = None if str(database) == ":memory:" else Path(database).parent / "status.json"
@@ -881,6 +890,7 @@ class Brain:
         self.skills = None
         self.experience = None
         self.memory = None
+        self.rag = None
         self.planner = None
         self.pipeline = None
         self.orchestrator = None
@@ -934,6 +944,13 @@ class Brain:
             self.skills = SkillLibrary(self.db, Path(database).parent / "skills")
             self.experience = Experience(self.db)
             self.memory = Memory(self.db, Path(database).parent / "memory.json")
+            embed_model = self.settings.get("ragEmbedModel") or self._rag_embed_model_override
+            self.rag = WorldRAG(
+                self.db,
+                ollama=self.ollama,
+                embed_model=embed_model,
+                knowledge_dirs=self._knowledge_dirs,
+            )
             self.planner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="willow-strategist") if planning else None
             self.pipeline = ConcurrentPipeline(model=self.model, profile=self.profile, ollama=self.ollama)
             self.orchestrator = WillowBotOrchestrator(
@@ -1124,6 +1141,43 @@ class Brain:
     def decisions_cap(self):
         return int(self.gameplay_limits["decisions_cap"])
 
+    @property
+    def rag_enabled(self):
+        if self._rag_enabled_override is not None:
+            return bool(self._rag_enabled_override)
+        mode = self.settings.get("rag")
+        if mode == "off":
+            return False
+        if mode == "on":
+            return True
+        if self.profile and "rag_enabled" in self.profile:
+            return bool(self.profile["rag_enabled"])
+        return True
+
+    @property
+    def rag_top_k(self):
+        if "ragTopK" in self.settings:
+            return int(self.settings["ragTopK"])
+        if self.profile and "rag_top_k" in self.profile:
+            return int(self.profile["rag_top_k"])
+        return 5
+
+    @property
+    def rag_budget_share(self):
+        if "ragBudgetShare" in self.settings:
+            return float(self.settings["ragBudgetShare"])
+        if self.profile and "rag_budget_share" in self.profile:
+            return float(self.profile["rag_budget_share"])
+        return 0.15
+
+    def rag_budget_bytes(self, target_budget):
+        if not self.rag_enabled:
+            return 0
+        share = max(0.0, min(0.40, self.rag_budget_share))
+        cap = min(int(target_budget), PROMPT_BYTES)
+        budget = int(cap * share)
+        return max(0, min(budget, max(0, int(target_budget) - 4096)))
+
     def _save_profile(self, profile):
         try:
             temporary = self.profile_path.with_suffix(".tmp")
@@ -1187,6 +1241,8 @@ class Brain:
             self.thinking = profile.get("thinking")
             if hasattr(self, "pipeline") and self.pipeline:
                 self.pipeline.profile = profile
+            if self.rag and profile.get("rag_embed_model") and not self._rag_embed_model_override:
+                self.rag.set_embed_model(profile["rag_embed_model"])
             LOG.info(modelprofile.format_startup_log(profile))
             return profile
         except Exception as exc:
@@ -1866,6 +1922,20 @@ class Brain:
         context.update(memory_context)
         context["observed_lessons"] = lessons
         context["recent_actions"] = recent_actions
+        if self.rag and self.rag_enabled:
+            rag_bytes = self.rag_budget_bytes(target_budget)
+            rag_k = self.rag_top_k
+            if rag_bytes >= 64 and rag_k > 0:
+                retrieved = self.rag.retrieve(
+                    observation,
+                    goal=context["saved_goal"],
+                    top_k=rag_k,
+                    max_bytes=rag_bytes,
+                    embed=True,
+                    sync_first=True,
+                )
+                if retrieved:
+                    context["retrieved_knowledge"] = retrieved
         for key in volatile_keys:
             if key in observed:
                 context[key] = observed[key]
@@ -1918,32 +1988,32 @@ class Brain:
             {"nearby_blocks": s(4, 2, 16), "craftable": s(4, 2, 16), "entities": s(2, 1, 8), "lookup": s(4, 2, 12),
              "observed_lessons": s(4, 2, 12), "recent_actions": s(6, 2, 16), "chat": 1, "memory_events": 0,
              "knowledge": s(4, 2, 12), "remembered_resources": s(2, 1, 8), "my_notes": s(4, 2, 12),
-             "my_placed_blocks": s(4, 2, 12), "waypoints": s(4, 2, 12)},
+             "my_placed_blocks": s(4, 2, 12), "waypoints": s(4, 2, 12), "retrieved_knowledge": s(3, 1, 8)},
             # Stage 1: Moderate trimming
             {"nearby_blocks": s(3, 2, 10), "craftable": s(3, 2, 10), "entities": s(1, 1, 4), "lookup": s(2, 2, 6),
              "observed_lessons": s(2, 1, 6), "recent_actions": s(2, 2, 8), "chat": 1, "memory_events": 0,
              "knowledge": s(2, 1, 6), "remembered_resources": s(1, 1, 4), "my_notes": s(2, 1, 6),
-             "my_placed_blocks": s(1, 1, 4), "waypoints": s(2, 1, 6)},
+             "my_placed_blocks": s(1, 1, 4), "waypoints": s(2, 1, 6), "retrieved_knowledge": s(2, 1, 4)},
             # Stage 2: Aggressive trimming & compaction
             {"nearby_blocks": 2, "craftable": 2, "entities": 1, "lookup": 1,
              "observed_lessons": 1, "recent_actions": 2, "chat": 1, "memory_events": 0,
              "knowledge": 1, "remembered_resources": 0, "my_notes": 1, "my_placed_blocks": 0,
-             "waypoints": 1},
+             "waypoints": 1, "retrieved_knowledge": 1},
             # Stage 3: Minimal survival floor
             {"nearby_blocks": 1, "craftable": 1, "entities": 0, "lookup": 0,
              "observed_lessons": 0, "recent_actions": 1, "chat": 1, "memory_events": 0,
              "knowledge": 0, "remembered_resources": 0, "my_notes": 0, "my_placed_blocks": 0,
-             "waypoints": 0},
+             "waypoints": 0, "retrieved_knowledge": 0},
             # Stage 4: Absolute emergency floor
             {"nearby_blocks": 0, "craftable": 0, "entities": 0, "lookup": 0,
              "observed_lessons": 0, "recent_actions": 0, "chat": 1, "memory_events": 0,
              "knowledge": 0, "remembered_resources": 0, "my_notes": 0, "my_placed_blocks": 0,
-             "waypoints": 0},
+             "waypoints": 0, "retrieved_knowledge": 0},
             # Stage 5: Ultra-compact fallback stripping verbose sensory/diagnostic dicts
             {"nearby_blocks": 0, "craftable": 0, "entities": 0, "lookup": 0,
              "observed_lessons": 0, "recent_actions": 0, "chat": 1, "memory_events": 0,
              "knowledge": 0, "remembered_resources": 0, "my_notes": 0, "my_placed_blocks": 0,
-             "waypoints": 0},
+             "waypoints": 0, "retrieved_knowledge": 0},
         ]
 
         system_prompt = SYSTEM_COMPACT if self.prompt_tokens < self.compact_threshold_tokens else SYSTEM
@@ -2493,6 +2563,9 @@ def main():
     parser.add_argument("--port-file", required=True, type=Path)
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--settings", default="{}", help="JSON per-model overrides from the settings screen")
+    parser.add_argument("--rag", choices=["auto", "on", "off"], default="auto", help="Enable/disable per-world SQLite RAG")
+    parser.add_argument("--rag-embed-model", default="", help="Optional local Ollama embedding model override")
+    parser.add_argument("--knowledge-dir", action="append", default=[], help="Optional curated Minecraft knowledge directory")
     args = parser.parse_args()
     args.database.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -2504,7 +2577,15 @@ def main():
     server = HTTPServer(("127.0.0.1", 0), Handler)
     server.timeout = 5
     server.token = token
-    server.brain = Brain(args.database, model=args.model, settings=json.loads(args.settings))
+    rag_override = None if args.rag == "auto" else (args.rag == "on")
+    server.brain = Brain(
+        args.database,
+        model=args.model,
+        settings=json.loads(args.settings),
+        rag_enabled=rag_override,
+        knowledge_dirs=args.knowledge_dir,
+        rag_embed_model=args.rag_embed_model,
+    )
     # Publish port file immediately so BrainBridge.java (5s poll timeout) connects before cold model benchmark
     temporary = args.port_file.with_suffix(".tmp")
     temporary.write_text(str(server.server_port))

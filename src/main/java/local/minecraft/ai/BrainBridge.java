@@ -25,6 +25,9 @@ final class BrainBridge implements AutoCloseable {
     private final Path directory;
     private final String model;
     private final String settings;
+    private final boolean ragEnabled;
+    private final String ragEmbedModel;
+    private final java.util.List<Path> knowledgeDirs;
     private final String token = UUID.randomUUID().toString() + UUID.randomUUID();
     private final ExecutorService executor = Executors.newSingleThreadExecutor(Thread.ofVirtual().factory());
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -66,10 +69,18 @@ final class BrainBridge implements AutoCloseable {
     }
 
     BrainBridge(Path script, Path directory, String model, String settings) {
+        this(script, directory, model, settings, true, "", java.util.List.of());
+    }
+
+    BrainBridge(Path script, Path directory, String model, String settings,
+                boolean ragEnabled, String ragEmbedModel, java.util.List<Path> knowledgeDirs) {
         this.script = script;
         this.directory = directory;
         this.model = model;
         this.settings = settings;
+        this.ragEnabled = ragEnabled;
+        this.ragEmbedModel = ragEmbedModel == null ? "" : ragEmbedModel.trim();
+        this.knowledgeDirs = knowledgeDirs == null ? java.util.List.of() : java.util.List.copyOf(knowledgeDirs);
     }
 
     private static final String[] BRAIN_RESOURCES = new String[]{
@@ -80,6 +91,7 @@ final class BrainBridge implements AutoCloseable {
             "memory.py",
             "multimodal.py",
             "orchestrator.py",
+            "rag.py",
             "hardware_opt/__init__.py",
             "hardware_opt/llm_client.py",
             "hardware_opt/telemetry_formatter.py",
@@ -104,6 +116,25 @@ final class BrainBridge implements AutoCloseable {
             "skills/critic.py",
             "skills/code_agent.py"
     };
+
+    private static final String[] STARTER_KNOWLEDGE = new String[]{
+            "recipes.md",
+            "mobs.md",
+            "biomes_and_mining.md"
+    };
+
+    static void extractKnowledge(Path directory) throws IOException {
+        Files.createDirectories(directory);
+        for (String name : STARTER_KNOWLEDGE) {
+            Path target = directory.resolve(name);
+            if (Files.exists(target)) continue; // Preserve user-edited curated knowledge files
+            try (var resource = BrainBridge.class.getResourceAsStream("/localai/brain/knowledge/" + name)) {
+                if (resource != null) {
+                    Files.copy(resource, target);
+                }
+            }
+        }
+    }
 
     static void extractScripts(Path directory) throws IOException {
         Files.createDirectories(directory);
@@ -159,9 +190,25 @@ final class BrainBridge implements AutoCloseable {
             cleanupStalePortFiles();
             Files.createDirectories(directory);
             portFile = directory.resolve("port-" + UUID.randomUUID() + ".txt");
-            ProcessBuilder builder = new ProcessBuilder(getPythonBinary(), script.toString(),
+            var cmd = new java.util.ArrayList<String>(java.util.List.of(
+                    getPythonBinary(), script.toString(),
                     "--database", directory.resolve("brain.sqlite3").toString(),
-                    "--port-file", portFile.toString(), "--model", model, "--settings", settings);
+                    "--port-file", portFile.toString(),
+                    "--model", model,
+                    "--settings", settings,
+                    "--rag", ragEnabled ? "auto" : "off"
+            ));
+            if (!ragEmbedModel.isEmpty()) {
+                cmd.add("--rag-embed-model");
+                cmd.add(ragEmbedModel);
+            }
+            for (Path kd : knowledgeDirs) {
+                if (kd != null) {
+                    cmd.add("--knowledge-dir");
+                    cmd.add(kd.toString());
+                }
+            }
+            ProcessBuilder builder = new ProcessBuilder(cmd);
             builder.environment().put("LOCALAI_TOKEN", token);
             builder.redirectErrorStream(true);
             builder.redirectOutput(directory.resolve("brain-startup.log").toFile());

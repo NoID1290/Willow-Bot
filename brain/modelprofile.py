@@ -33,7 +33,11 @@ BYTES_PER_TOKEN = 3.5
 TEMPLATE_TOKENS = 256
 PROMPT_BYTES_CAP = 131072
 PROMPT_BYTES_MIN = 6000
-SETTING_KEYS = {"contextLength", "actorTokens", "planTokens", "temperature", "think", "vision", "strategistTemperature", "roles", "bounded_repetition"}
+SETTING_KEYS = {
+    "contextLength", "actorTokens", "planTokens", "temperature", "think", "vision",
+    "strategistTemperature", "roles", "bounded_repetition",
+    "rag", "ragTopK", "ragBudgetShare", "ragEmbedModel",
+}
 
 DECISION_LIMITS = {
     "target": 96,
@@ -517,6 +521,22 @@ def validate_settings(settings):
             if value not in ("auto", "on", "off"):
                 raise ValueError("vision must be auto, on or off")
             clean[key] = value
+        elif key == "rag":
+            if value not in ("auto", "on", "off"):
+                raise ValueError("rag must be auto, on or off")
+            clean[key] = value
+        elif key == "ragTopK":
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 16:
+                raise ValueError("ragTopK must be an integer between 1 and 16")
+            clean[key] = value
+        elif key == "ragBudgetShare":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 0.40:
+                raise ValueError("ragBudgetShare must be between 0.0 and 0.40")
+            clean[key] = round(float(value), 3)
+        elif key == "ragEmbedModel":
+            if not isinstance(value, str) or len(value) > 128 or any(ord(c) < 32 for c in value) or "cloud" in value.lower():
+                raise ValueError("ragEmbedModel must be a valid local Ollama embedding model name")
+            clean[key] = value.strip()
         elif key == "temperature":
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 2:
                 raise ValueError("temperature must be between 0 and 2")
@@ -882,6 +902,32 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         planner_mode = "disabled"
     sources["planner_mode"] = f"single_gpu_policy({planner_mode}, num_parallel=1)"
 
+    # RAG retrieval auto-tuning: scale top-k and prompt-budget share with context/hardware,
+    # allowing per-model overrides in modelSettings (rag, ragTopK, ragBudgetShare, ragEmbedModel).
+    if context <= 8192 or (hw_mode and preset_name == "low_vram"):
+        auto_rag_top_k = 3
+        auto_rag_share = 0.10
+    elif context <= 16384 or (hw_mode and preset_name in ("medium_vram", "rtx4070ti_5800x3d")):
+        auto_rag_top_k = 5
+        auto_rag_share = 0.15
+    else:
+        auto_rag_top_k = 8
+        auto_rag_share = 0.18
+    rag_mode = settings.get("rag", "auto")
+    rag_enabled = rag_mode != "off"
+    rag_top_k = int(settings.get("ragTopK", auto_rag_top_k)) if rag_enabled else 0
+    rag_budget_share = round(float(settings.get("ragBudgetShare", auto_rag_share)), 3) if rag_enabled else 0.0
+    rag_budget_bytes = (
+        int(min(min(prompt_bytes, DEFAULT_PROMPT_BYTES) * rag_budget_share, max(0, prompt_bytes - 4096)))
+        if rag_enabled else 0
+    )
+    rag_embed_model = str(settings.get("ragEmbedModel") or "")
+    sources["rag"] = (
+        "user_settings"
+        if any(k in settings for k in ("rag", "ragTopK", "ragBudgetShare", "ragEmbedModel"))
+        else f"context_scale(ctx={context}, k={auto_rag_top_k}, share={auto_rag_share})"
+    )
+
     # Configure Role-Aware parameters (actor vs strategist); thinking per role was decided above.
     actor_think_value = None
     if thinking_supported:
@@ -989,6 +1035,13 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         "gen_tps": round(measured_gen_tps, 1),
         "timeouts": timeouts,
         "planner_mode": planner_mode,
+        "rag_enabled": rag_enabled,
+        "rag_top_k": rag_top_k,
+        "rag_auto_top_k": auto_rag_top_k,
+        "rag_budget_share": rag_budget_share,
+        "rag_auto_budget_share": auto_rag_share,
+        "rag_budget_bytes": rag_budget_bytes,
+        "rag_embed_model": rag_embed_model,
         "decision_limits": dict(DECISION_LIMITS),
         "gameplay_limits": gameplay_limits,
         "preset": preset_name,
@@ -1219,7 +1272,9 @@ def format_startup_log(profile):
         f"limits=(req={limits.get('request_limit_bytes')}B, resp={limits.get('response_limit_bytes')}B, "
         f"lessons={limits.get('lessons_cap')}, decisions={limits.get('decisions_cap')}, "
         f"goto={limits.get('goto_min_distance')}-{limits.get('goto_max_range')}m, src={sources.get('gameplay_limits')}) "
-        f"planner_mode={profile.get('planner_mode')} vision={profile.get('vision_enabled')}"
+        f"planner_mode={profile.get('planner_mode')} vision={profile.get('vision_enabled')} "
+        f"rag={'on' if profile.get('rag_enabled') else 'off'}(k={profile.get('rag_top_k', 0)}, "
+        f"share={profile.get('rag_budget_share', 0.0)}, budget={profile.get('rag_budget_bytes', 0)}B)"
     )
 
 

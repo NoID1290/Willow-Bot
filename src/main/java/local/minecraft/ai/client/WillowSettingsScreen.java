@@ -109,23 +109,32 @@ public final class WillowSettingsScreen extends Screen {
         temperature = field(x, y + 66, "Temperature", temperatureValue,
                 "Sampling temperature 0-2. Blank = the model's own recommended default.");
         String think = settings.think == null ? "auto" : settings.think;
-        var thinking = addRenderableWidget(Button.builder(Component.literal("Thinking: " + think), b -> {
+        var thinking = addRenderableWidget(Button.builder(Component.literal("Think: " + think), b -> {
             int index = java.util.Arrays.asList(THINK).indexOf(settings.think == null ? "auto" : settings.think);
             settings.think = THINK[(index + 1) % THINK.length];
             rebuild();
             preview();
-        }).bounds(center + 5, y + 88, 100, 20).build());
+        }).bounds(center + 5, y + 88, 66, 20).build());
         thinking.setTooltip(Tooltip.create(Component.literal(
                 "auto/on: reason before acting when the model supports it. off: faster, less careful.")));
         String vis = settings.vision == null ? "auto" : settings.vision;
-        var visionBtn = addRenderableWidget(Button.builder(Component.literal("Vision: " + vis), b -> {
+        var visionBtn = addRenderableWidget(Button.builder(Component.literal("Vis: " + vis), b -> {
             int index = java.util.Arrays.asList(THINK).indexOf(settings.vision == null ? "auto" : settings.vision);
             settings.vision = THINK[(index + 1) % THINK.length];
             rebuild();
             preview();
-        }).bounds(center + 110, y + 88, 100, 20).build());
+        }).bounds(center + 74, y + 88, 66, 20).build());
         visionBtn.setTooltip(Tooltip.create(Component.literal(
                 "auto/on: send first-person camera snapshots when the model supports vision. off: text-only.")));
+        String rag = settings.rag == null ? "auto" : settings.rag;
+        var ragBtn = addRenderableWidget(Button.builder(Component.literal("RAG: " + rag), b -> {
+            int index = java.util.Arrays.asList(THINK).indexOf(settings.rag == null ? "auto" : settings.rag);
+            settings.rag = THINK[(index + 1) % THINK.length];
+            rebuild();
+            preview();
+        }).bounds(center + 143, y + 88, 67, 20).build());
+        ragBtn.setTooltip(Tooltip.create(Component.literal(
+                "auto/on: retrieve relevant world memory and Minecraft knowledge inside the prompt budget. off: disable RAG.")));
         for (var box : List.of(context, actor, plan, temperature)) box.setResponder(value -> previewSoon());
 
         int buttons = y + 156;
@@ -168,6 +177,10 @@ public final class WillowSettingsScreen extends Screen {
         }
         parsed.think = settings.think;
         parsed.vision = settings.vision;
+        parsed.rag = settings.rag;
+        parsed.ragTopK = settings.ragTopK;
+        parsed.ragBudgetShare = settings.ragBudgetShare;
+        parsed.ragEmbedModel = settings.ragEmbedModel;
         parsed.validate();
         return parsed;
     }
@@ -259,7 +272,10 @@ public final class WillowSettingsScreen extends Screen {
                 + (p.get("thinking_supported").getAsBoolean() ? "" : " (unsupported)")
                 + "  Vision: " + (p.has("vision_enabled") && p.get("vision_enabled").getAsBoolean() ? "on" : "off"));
         lines.add("Output: actor " + p.get("actor_tokens").getAsInt() + ", strategist " + p.get("plan_tokens").getAsInt());
-        lines.add("Prompt budget: " + p.get("prompt_bytes").getAsInt() + " bytes");
+        String ragInfo = p.has("rag_enabled") && p.get("rag_enabled").getAsBoolean()
+                ? "  RAG: k=" + p.get("rag_top_k").getAsInt() + " (" + p.get("rag_budget_bytes").getAsInt() + "B)"
+                : "  RAG: off";
+        lines.add("Prompt: " + p.get("prompt_bytes").getAsInt() + "B" + ragInfo);
         var options = p.getAsJsonObject("options");
         var defaults = p.getAsJsonObject("model_defaults");
         lines.add("Temperature: " + (options.has("temperature") ? options.get("temperature").getAsString()

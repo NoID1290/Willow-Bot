@@ -77,6 +77,9 @@ public final class LocalAiMod implements ModInitializer {
         boolean chooseModelOnStart = true;
         boolean cinematicCamera = true;
         boolean stopOllamaOnExit = true;
+        boolean ragEnabled = true;
+        String ragEmbedModel = "";
+        String knowledgeDir = "";
         java.util.concurrent.ConcurrentSkipListMap<String, ModelSettings> modelSettings =
                 new java.util.concurrent.ConcurrentSkipListMap<>();
     }
@@ -516,8 +519,23 @@ public final class LocalAiMod implements ModInitializer {
 
     private BrainBridge newBridge(String model) {
         Path root = FabricLoader.getInstance().getConfigDir().resolve("localai");
-        return new BrainBridge(root.resolve("runtime/server.py"), server.getWorldPath(LevelResource.ROOT).resolve("localai"),
-                model, modelSettings(model).toJson());
+        Path defaultKnowledge = root.resolve("knowledge");
+        try {
+            BrainBridge.extractKnowledge(defaultKnowledge);
+        } catch (IOException e) {
+            LOG.warn("Could not extract starter knowledge files: {}", e.getMessage());
+        }
+        var knowledgeDirs = new ArrayList<Path>();
+        knowledgeDirs.add(defaultKnowledge);
+        if (config != null && config.knowledgeDir != null && !config.knowledgeDir.isBlank()) {
+            knowledgeDirs.add(Path.of(config.knowledgeDir.trim()));
+        }
+        Path worldDir = server.getWorldPath(LevelResource.ROOT).resolve("localai");
+        knowledgeDirs.add(worldDir.resolve("knowledge"));
+        boolean ragOn = config == null || config.ragEnabled;
+        String embedModel = config == null || config.ragEmbedModel == null ? "" : config.ragEmbedModel;
+        return new BrainBridge(root.resolve("runtime/server.py"), worldDir,
+                model, modelSettings(model).toJson(), ragOn, embedModel, knowledgeDirs);
     }
 
     private void restartBrain() throws IOException {

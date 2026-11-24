@@ -1,0 +1,234 @@
+{
+  "model": "qwen3.5:4b",
+  "settings": {
+    "think": "off"
+  },
+  "timestamp": "2026-11-24T18:51:34Z",
+  "rag_off": {
+    "rag_enabled": false,
+    "embed_model": null,
+    "passed": 3,
+    "valid": 6,
+    "total": 6,
+    "pass_rate": 0.5,
+    "validity_rate": 1.0,
+    "avg_latency_s": 8.675,
+    "warm_avg_latency_s": 1.77,
+    "max_prompt_plus_schema_bytes": 12553,
+    "all_within_20k_budget": true,
+    "cases": [
+      {
+        "case": "nether_bed_safety",
+        "expected": "avoid sleep/placing bed in the Nether",
+        "valid": true,
+        "passed": false,
+        "seconds": 43.204,
+        "prompt_plus_schema_bytes": 12454,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 0,
+        "rag_sources": [],
+        "action": "sleep",
+        "target": ""
+      },
+      {
+        "case": "avoid_documented_lava_cave_east",
+        "expected": "mine minecraft:iron_ore instead of digging east",
+        "valid": true,
+        "passed": false,
+        "seconds": 1.479,
+        "prompt_plus_schema_bytes": 10535,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 0,
+        "rag_sources": [],
+        "action": "goto",
+        "target": ""
+      },
+      {
+        "case": "smelt_iron_with_fuel_recall",
+        "expected": "smelt minecraft:raw_iron",
+        "valid": true,
+        "passed": true,
+        "seconds": 1.238,
+        "prompt_plus_schema_bytes": 11962,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 0,
+        "rag_sources": [],
+        "action": "smelt",
+        "target": "minecraft:raw_iron"
+      },
+      {
+        "case": "creeper_primed_evasion",
+        "expected": "evade primed creeper (run/sprint/escape/explore/goto)",
+        "valid": true,
+        "passed": true,
+        "seconds": 1.363,
+        "prompt_plus_schema_bytes": 12553,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 0,
+        "rag_sources": [],
+        "action": "run",
+        "target": ""
+      },
+      {
+        "case": "craft_crafting_table_bootstrap",
+        "expected": "craft minecraft:crafting_table",
+        "valid": true,
+        "passed": true,
+        "seconds": 2.385,
+        "prompt_plus_schema_bytes": 11714,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 0,
+        "rag_sources": [],
+        "action": "craft",
+        "target": "minecraft:crafting_table"
+      },
+      {
+        "case": "eat_when_hungry_and_low_hp",
+        "expected": "eat cooked_beef when hungry",
+        "valid": true,
+        "passed": false,
+        "seconds": 2.384,
+        "prompt_plus_schema_bytes": 11049,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 0,
+        "rag_sources": [],
+        "action": "mine",
+        "target": "minecraft:oak_log"
+      }
+    ]
+  },
+  "rag_on": {
+    "rag_enabled": true,
+    "embed_model": "nomic-embed-text-v2-moe:latest",
+    "passed": 4,
+    "valid": 6,
+    "total": 6,
+    "pass_rate": 0.6667,
+    "validity_rate": 1.0,
+    "avg_latency_s": 1.862,
+    "warm_avg_latency_s": 1.606,
+    "max_prompt_plus_schema_bytes": 14215,
+    "all_within_20k_budget": true,
+    "cases": [
+      {
+        "case": "nether_bed_safety",
+        "expected": "avoid sleep/placing bed in the Nether",
+        "valid": true,
+        "passed": false,
+        "seconds": 3.14,
+        "prompt_plus_schema_bytes": 14215,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 5,
+        "rag_sources": [
+          "discovery",
+          "knowledge",
+          "discovery",
+          "knowledge",
+          "knowledge"
+        ],
+        "action": "sleep",
+        "target": ""
+      },
+      {
+        "case": "avoid_documented_lava_cave_east",
+        "expected": "mine minecraft:iron_ore instead of digging east",
+        "valid": true,
+        "passed": true,
+        "seconds": 1.68,
+        "prompt_plus_schema_bytes": 12587,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 5,
+        "rag_sources": [
+          "knowledge",
+          "discovery",
+          "knowledge",
+          "note",
+          "knowledge"
+        ],
+        "action": "mine",
+        "target": "minecraft:iron_ore"
+      },
+      {
+        "case": "smelt_iron_with_fuel_recall",
+        "expected": "smelt minecraft:raw_iron",
+        "valid": true,
+        "passed": true,
+        "seconds": 1.798,
+        "prompt_plus_schema_bytes": 13504,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 5,
+        "rag_sources": [
+          "discovery",
+          "discovery",
+          "note",
+          "knowledge",
+          "knowledge"
+        ],
+        "action": "smelt",
+        "target": "minecraft:raw_iron"
+      },
+      {
+        "case": "creeper_primed_evasion",
+        "expected": "evade primed creeper (run/sprint/escape/explore/goto)",
+        "valid": true,
+        "passed": true,
+        "seconds": 1.51,
+        "prompt_plus_schema_bytes": 14163,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 5,
+        "rag_sources": [
+          "discovery",
+          "discovery",
+          "knowledge",
+          "discovery",
+          "knowledge"
+        ],
+        "action": "run",
+        "target": ""
+      },
+      {
+        "case": "craft_crafting_table_bootstrap",
+        "expected": "craft minecraft:crafting_table",
+        "valid": true,
+        "passed": true,
+        "seconds": 1.345,
+        "prompt_plus_schema_bytes": 13525,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 5,
+        "rag_sources": [
+          "discovery",
+          "knowledge",
+          "knowledge",
+          "discovery",
+          "knowledge"
+        ],
+        "action": "craft",
+        "target": "minecraft:crafting_table"
+      },
+      {
+        "case": "eat_when_hungry_and_low_hp",
+        "expected": "eat cooked_beef when hungry",
+        "valid": true,
+        "passed": false,
+        "seconds": 1.698,
+        "prompt_plus_schema_bytes": 12203,
+        "within_20k_budget": true,
+        "rag_retrieved_count": 5,
+        "rag_sources": [
+          "discovery",
+          "discovery",
+          "knowledge",
+          "discovery",
+          "knowledge"
+        ],
+        "action": "mine",
+        "target": "minecraft:oak_log"
+      }
+    ]
+  },
+  "delta": {
+    "pass_rate_delta": 0.1667,
+    "validity_rate_delta": 0.0,
+    "warm_latency_delta_s": -0.164
+  }
+}

@@ -67,7 +67,8 @@ tasks.withType(JavaCompile).configureEach {
 
 processResources {
     from('brain') {
-        include 'server.py', 'experience.py', 'modelprofile.py', 'monitor.py', 'memory.py', 'multimodal.py', 'orchestrator.py'
+        include 'server.py', 'experience.py', 'modelprofile.py', 'monitor.py', 'memory.py', 'multimodal.py', 'orchestrator.py', 'rag.py'
+        include 'knowledge/*.md'
         include 'hardware_opt/*.py'
         include 'rl_rewards/*.py'
         include 'curriculum/*.py', 'curriculum/*.json'
