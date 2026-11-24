@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 import shutil
 
-from dependencies import ROOT, FILES, main as dependencies
+from dependencies import ROOT, FILES, LAUNCHER_PROFILE, main as dependencies
 
 
 def main():
@@ -35,6 +35,11 @@ def main():
         if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(destination.read_bytes()).digest():
             raise RuntimeError(f"Installation verification failed: {destination}")
         print(f"Installed {destination}")
+    profile_dir = args.minecraft / "versions" / LAUNCHER_PROFILE
+    if profile_dir.is_dir():
+        print(f"Launcher profile ready: {LAUNCHER_PROFILE}")
+    else:
+        print(f"Note: install Fabric Loader profile '{LAUNCHER_PROFILE}' via https://fabricmc.net/use/installer/")
 
 
 if __name__ == "__main__":

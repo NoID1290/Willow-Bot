@@ -10,10 +10,10 @@ repositories {
 }
 
 dependencies {
-    minecraft 'com.mojang:minecraft:26.3'
-    implementation 'net.fabricmc:fabric-loader:0.19.5'
-    implementation 'net.fabricmc.fabric-api:fabric-api:0.161.0+26.3'
-    implementation files('libs/fabric-carpet-26.3+v260915.jar')
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+    implementation files("libs/fabric-carpet-${project.carpet_version}.jar")
 }
 
 loom {
@@ -37,12 +37,20 @@ loom {
             client()
             name 'Local AI model picker smoke test'
             vmArg '-Dlocalai.clientSmoke=true'
+            if (System.getenv('WAYLAND_DISPLAY') && !System.getenv('DISPLAY')) {
+                vmArg '-DMC_DEBUG_ENABLED=true'
+                vmArg '-DMC_DEBUG_PREFER_WAYLAND=true'
+            }
             runDir 'build/client-smoke'
         }
         clientCameraSmoke {
             client()
             name 'Local AI in-world cinematic camera test'
             vmArg '-Dlocalai.clientCameraSmoke=true'
+            if (System.getenv('WAYLAND_DISPLAY') && !System.getenv('DISPLAY')) {
+                vmArg '-DMC_DEBUG_ENABLED=true'
+                vmArg '-DMC_DEBUG_PREFER_WAYLAND=true'
+            }
             runDir 'build/client-camera-smoke'
         }
     }

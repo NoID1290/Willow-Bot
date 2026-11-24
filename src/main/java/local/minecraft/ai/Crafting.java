@@ -416,10 +416,10 @@ final class Crafting {
         for (int slot : plan.slots()) {
             if (slot >= 0) player.getInventory().removeItem(slot, 1);
         }
-        player.getInventory().placeItemBackInInventory(output.copy(), net.minecraft.util.Prediction.SERVER_ONLY);
+        player.getInventory().placeItemBackInInventory(output.copy());
         for (ItemStack remainder : remainders) {
             if (!remainder.isEmpty()) {
-                player.getInventory().placeItemBackInInventory(remainder, net.minecraft.util.Prediction.SERVER_ONLY);
+                player.getInventory().placeItemBackInInventory(remainder);
             }
         }
         player.awardRecipes(List.of(plan.holder()));

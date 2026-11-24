@@ -1,14 +1,14 @@
 # Willow: local autonomous Minecraft player
 
-Fabric **Minecraft Java 26.3**, Fabric Loader **0.19.5**, Carpet
-**26.3+v260915**, Fabric API **0.161.0+26.3**, Java **25**, Python **3.10+**,
+Fabric **Minecraft Java 26.2**, Fabric Loader **0.20.1** (`>=0.19.3`), Carpet
+**26.2+v260616**, Fabric API **0.161.0+26.2**, Java **25**, Python **3.10+**,
 and Ollama. This is a working experimental survival agent, not a trained
 Minecraft expert or a promise to finish the game.
 
 ## Using it
 
 The installer places three JARs in `~/.minecraft/mods`. Restart Minecraft using
-your existing **fabric-loader-0.19.5-26.3** installation, then open a **new test
+your existing **fabric-loader-0.20.1-26.2** installation, then open a **new test
 world**. A **Choose Willow's AI** screen lists the text-generation models already
 installed in local Ollama. Select one and click **Start Willow**. The last selected
 model is remembered; **Refresh** reloads the list and **Not now** leaves Willow
@@ -544,7 +544,7 @@ SQLite retains at most 20,000 decisions, 2,000 observed lessons and 10,000
 situation/action lookup rows. Observed successes/failures are stored separately
 from the model's speculative claims, so "I crafted a tool" is not treated as
 proof that crafting succeeded. Player inventory, position, and
-respawn data are saved in Minecraft 26.3's normal `players/data` files.
+respawn data are saved in Minecraft 26.2's normal `players/data` files.
 
 ### Permanent memory (`brain/memory.py`)
 
@@ -702,10 +702,10 @@ not measure the full multi-role loop. Test worlds are isolated in `build/`, not 
 
 ## Upstream references
 
-- [Fabric 26.3 compatibility and Java/build changes](https://fabricmc.net/2026/09/15/263.html)
+- [Fabric 26.2 compatibility and Java/build changes](https://fabricmc.net/2026/06/15/262.html)
 - [Carpet source and license](https://github.com/gnembon/fabric-carpet)
-- [Carpet 26.3 release](https://modrinth.com/mod/carpet/version/yt9oDFOj)
-- [Fabric API 26.3 release](https://modrinth.com/mod/fabric-api/version/bNnaTiuM)
+- [Carpet 26.2 release](https://modrinth.com/mod/carpet/version/bGrLxJ8v)
+- [Fabric API 26.2 release](https://modrinth.com/mod/fabric-api/version/ewUK83HI)
 - [Official Qwen3.5 9B model](https://ollama.com/library/qwen3.5:9b-q4_K_M)
 - [Official Qwen3.5 4B model](https://ollama.com/library/qwen3.5:4b)
 - [Official Gemma 4 12B QAT Q4_0 model](https://ollama.com/library/gemma4:12b-it-qat)

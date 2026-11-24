@@ -972,11 +972,11 @@ final class Actions {
         int batch = Math.min(inputStack.getCount(), maxCapacity);
         player.getInventory().removeItem(fuelSlot, 1);
         if (isLava) {
-            player.getInventory().placeItemBackInInventory(new ItemStack(Items.BUCKET), net.minecraft.util.Prediction.SERVER_ONLY);
+            player.getInventory().placeItemBackInInventory(new ItemStack(Items.BUCKET));
         }
         player.getInventory().removeItem(inputSlot, batch);
         ItemStack smelted = resultProto.copyWithCount(batch);
-        player.getInventory().placeItemBackInInventory(smelted, net.minecraft.util.Prediction.SERVER_ONLY);
+        player.getInventory().placeItemBackInInventory(smelted);
         player.inventoryMenu.broadcastChanges();
         finish(true, "Smelted " + batch + " " + BuiltInRegistries.ITEM.getKey(resultProto.getItem()));
     }
@@ -1044,7 +1044,7 @@ final class Actions {
             if (!canHold(cStack)) continue;
             ItemStack taken = container.removeItem(c, cStack.getCount());
             container.setChanged();
-            player.getInventory().placeItemBackInInventory(taken, net.minecraft.util.Prediction.SERVER_ONLY);
+            player.getInventory().placeItemBackInInventory(taken);
             player.inventoryMenu.broadcastChanges();
             finish(true, "Retrieved " + taken.getCount() + " " + id + " from chest at " + chestPos.toShortString());
             return;
@@ -1054,7 +1054,7 @@ final class Actions {
 
     private void sleepInBed() {
         var bedRule = player.level().environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.BED_RULE, player.blockPosition());
-        if (bedRule != null && bedRule.destroyOnUse()) {
+        if (bedRule != null && bedRule.explodes()) {
             throw new IllegalArgumentException("Beds explode in this dimension");
         }
         BlockPos bedPos = BlockPos.betweenClosedStream(
@@ -1134,7 +1134,7 @@ final class Actions {
             offer.increaseUses();
             merchant.notifyTrade(offer);
             ItemStack output = offer.assemble();
-            player.getInventory().placeItemBackInInventory(output, net.minecraft.util.Prediction.SERVER_ONLY);
+            player.getInventory().placeItemBackInInventory(output);
             player.inventoryMenu.broadcastChanges();
             finish(true, "Traded with villager for " + output.getCount() + " " + resultId);
             return;
@@ -1472,7 +1472,7 @@ final class Actions {
                     } else if (player.hasLineOfSight(entity) && player.getAttackStrengthScale(0) >= 0.95) {
                         pack().lookAt(entity.getEyePosition());
                         player.attack(entity);
-                        player.swing(InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+                        player.swing(InteractionHand.MAIN_HAND, true);
                     }
                 }
                 case "pickup" -> {

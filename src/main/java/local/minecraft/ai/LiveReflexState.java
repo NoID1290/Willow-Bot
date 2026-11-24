@@ -220,7 +220,7 @@ final class LiveReflexState {
                 actions.equipBestWeapon();
                 pack.lookAt(closeTarget.getEyePosition());
                 player.attack(closeTarget);
-                player.swing(InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+                player.swing(InteractionHand.MAIN_HAND, true);
                 this.combatOrFleeActive = true;
                 this.activeHazard = "MELEE_DEFENSE";
                 return false;
