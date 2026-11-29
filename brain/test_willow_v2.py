@@ -123,6 +123,17 @@ class Deliverable0HardwareOptTests(unittest.TestCase):
         self.assertFalse(opts["use_mlock"])
         self.assertTrue(opts["flash_attn"])
 
+    def test_dynamic_suffix_respects_num_ctx_headroom(self):
+        opt = LocalInferenceOptimizer(processor_count=8)
+        opt.num_ctx = 2048
+        opt.num_predict = 512
+        big_prefix = "system rule " * 400  # ~1371 tokens
+        big_suffix = "block entry " * 600  # ~2057 tokens
+        payload = opt.build_request_payload(big_prefix, big_suffix)
+        user_text = payload["messages"][1]["content"]
+        # Headroom = 2048 - ~1371 - 512 - 128 = ~37 -> clamped to min 128 tokens (~448 bytes), far smaller than big_suffix.
+        self.assertLess(len(user_text.encode("utf-8")), 1000)
+
     def test_single_flight_priority_queue_and_reflex_pause(self):
         execution_order: list[str] = []
         hold_first = threading.Event()

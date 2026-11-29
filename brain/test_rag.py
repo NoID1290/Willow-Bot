@@ -352,6 +352,53 @@ class RagUnitTests(unittest.TestCase):
         self.assertTrue(hits)
         self.assertIn("bed", hits[0]["text"].lower())
 
+    def test_embedder_uses_cpu_only_truncate_backoff_and_unified_model_priority(self):
+        import rag
+        from skills import legacy_skills
+
+        self.assertEqual(legacy_skills.EMBEDDING_MODELS[0], rag.DEFAULT_EMBED_MODELS[0])
+
+        captured = []
+
+        def fake_urlopen(req, timeout=10):
+            url = req if isinstance(req, str) else req.full_url
+            if url.endswith("/api/tags"):
+                return io.BytesIO(json.dumps({
+                    "models": [
+                        {"name": "qwen3-embedding:0.6b", "capabilities": ["embedding"]},
+                        {"name": "nomic-embed-text-v2-moe:latest", "capabilities": ["embedding"]},
+                    ]
+                }).encode("utf-8"))
+            body = json.loads(req.data.decode("utf-8"))
+            captured.append(body)
+            return io.BytesIO(json.dumps({"embeddings": [[1.0, 0.0] for _ in body["input"]]}).encode("utf-8"))
+
+        embedder = rag.LocalEmbedder(ollama="http://127.0.0.1:11434")
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            model, vecs = embedder.embed_batch(["hello world", "oak log"])
+        self.assertEqual(model, "nomic-embed-text-v2-moe:latest")
+        self.assertEqual(len(vecs), 2)
+        self.assertEqual(len(captured), 1)
+        self.assertIs(captured[0]["truncate"], True)
+        self.assertEqual(captured[0]["options"], {"num_gpu": 0, "num_ctx": 512})
+
+        # Verify failure backoff stops consecutive embed calls from double-stalling.
+        call_count = 0
+
+        def failing_urlopen(req, timeout=10):
+            nonlocal call_count
+            url = req if isinstance(req, str) else req.full_url
+            if url.endswith("/api/tags"):
+                return io.BytesIO(json.dumps({"models": [{"name": "nomic-embed-text-v2-moe:latest"}]}).encode("utf-8"))
+            call_count += 1
+            raise TimeoutError("timed out")
+
+        embedder2 = rag.LocalEmbedder(ollama="http://127.0.0.1:11434")
+        with patch("urllib.request.urlopen", side_effect=failing_urlopen):
+            embedder2.embed_batch(["chunk1"])
+            embedder2.embed_query("query1")
+        self.assertEqual(call_count, 1, "Second embed call during backoff must skip network immediately")
+
 
 if __name__ == "__main__":
     unittest.main()

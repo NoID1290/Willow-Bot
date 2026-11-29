@@ -244,7 +244,11 @@ class LocalInferenceOptimizer:
         format_schema: dict[str, Any] | str | None = "json",
     ) -> dict[str, Any]:
         """Constructs KV-cache aligned Ollama /api/chat payload with 100% static system prefix."""
-        trimmed_suffix = self.clamp_dynamic_suffix(dynamic_suffix)
+        options = self.build_options(num_predict=num_predict, temperature=temperature)
+        prefix_tokens = estimate_tokens(static_prefix)
+        ctx_headroom = max(128, self.num_ctx - prefix_tokens - int(options["num_predict"]) - 128)
+        suffix_limit = min(MAX_DYNAMIC_SUFFIX_TOKENS, ctx_headroom)
+        trimmed_suffix = self.clamp_dynamic_suffix(dynamic_suffix, max_tokens=suffix_limit)
         messages = [
             {"role": "system", "content": static_prefix},
             {"role": "user", "content": trimmed_suffix},
@@ -254,7 +258,7 @@ class LocalInferenceOptimizer:
             "keep_alive": self.keep_alive,
             "stream": bool(stream),
             "messages": messages,
-            "options": self.build_options(num_predict=num_predict, temperature=temperature),
+            "options": options,
         }
         if format_schema is not None:
             payload["format"] = format_schema

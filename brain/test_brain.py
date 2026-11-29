@@ -1,11 +1,17 @@
 import copy
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 
-from server import Brain, CONTEXT, OUTPUT_TOKENS, PROMPT_BYTES, SCHEMA, action_schema, action_targets, allowed_actions, compact, craft_targets, validate_action, validate_decision
+from server import (
+    Brain, CONTEXT, OUTPUT_TOKENS, PLAN_SCHEMA, PLAN_SYSTEM_COMPACT, PROMPT_BYTES,
+    SCHEMA, action_schema, action_targets, allowed_actions, compact, craft_targets,
+    validate_action, validate_decision,
+)
 
 
 def decision(**changes):
@@ -829,6 +835,199 @@ class BrainTests(unittest.TestCase):
             dec = self.brain.decide(obs)
         self.assertEqual(dec["action"], "explore")
         self.assertEqual([dec["x"], dec["y"], dec["z"]], [174, 65, 102])
+
+    def test_compact_action_schema_fits_4k_budget_and_setter_syncs_actor_role(self):
+        obs = {
+            "position": [10, 64, 10],
+            "health": 20,
+            "food": 20,
+            "dimension": "minecraft:overworld",
+            "inventory": [
+                "minecraft:cobblestone=16",
+                "minecraft:oak_planks=16",
+                "minecraft:raw_iron=4",
+            ],
+            "placeable": ["minecraft:cobblestone", "minecraft:oak_planks"],
+            "craftable": ["minecraft:crafting_table", "minecraft:stick", "minecraft:wooden_pickaxe"],
+            "smeltable": ["minecraft:raw_iron"],
+            "trades": ["minecraft:emerald"],
+            "crafting": {
+                "table_reachable": True,
+                "furnace_reachable": True,
+                "chest_reachable": True,
+                "placement_sites": [[11, 64, 10], [10, 64, 11], [9, 64, 10], [10, 64, 9]],
+            },
+            "nearby_blocks": [
+                {"id": "minecraft:oak_log", "at": [12, 64, 10], "reachable": True},
+                {"id": "minecraft:stone", "at": [12, 64, 11], "reachable": True},
+            ],
+            "entities": [
+                {"id": 42, "type": "minecraft:zombie", "hostile": True, "distance": 6.0},
+                {"id": 43, "type": "minecraft:villager", "distance": 5.0},
+                {"id": 44, "type": "minecraft:item", "item": "minecraft:oak_log", "distance": 3.0},
+            ],
+            "sight": {"retina": ["....."] * 5, "horizon": {"N": "flat"}, "visual_summary": "x" * 600},
+        }
+        schema = action_schema(obs)
+        self.assertIn("$defs", schema)
+        self.assertIn("oneOf", schema)
+        schema_bytes = len(compact(schema).encode("utf-8"))
+        self.assertLess(schema_bytes, 7200, "Deduplicated $defs schema must stay compact even with all 13 actions")
+
+        self.brain.profile = {
+            "prompt_bytes": 20000,
+            "roles": {"actor": {"prompt_bytes": 20000}, "strategist": {"prompt_bytes": 18000}},
+        }
+        self.brain.prompt_bytes = 9500
+        self.assertEqual(self.brain.profile["roles"]["actor"]["prompt_bytes"], 9500)
+        msgs = self.brain.messages(obs, role="actor")
+        self.assertLessEqual(len(compact(msgs).encode("utf-8")) + schema_bytes, 9500)
+
+    def test_inference_recovers_from_ollama_context_and_vram_errors(self):
+        self.brain.profile = {
+            "model": "granite4.2:8b",
+            "context": 16384,
+            "trained_context": 131072,
+            "actor_tokens": 576,
+            "plan_tokens": 2048,
+            "bytes_per_token": 3.5,
+            "prompt_tokens": 13000,
+            "prompt_bytes": 40000,
+            "vision_enabled": True,
+            "options": {"num_ctx": 16384, "num_thread": 6, "temperature": 0.2},
+            "roles": {
+                "actor": {"num_ctx": 16384, "num_predict": 576, "prompt_tokens": 14000, "prompt_bytes": 40000, "timeout": 45},
+                "strategist": {"num_ctx": 16384, "num_predict": 2048, "prompt_tokens": 13000, "prompt_bytes": 38000, "timeout": 90},
+            },
+        }
+        user_payload = compact({
+            "position": [0, 64, 0],
+            "health": 20,
+            "food": 20,
+            "retrieved_knowledge": [{"text": "entry " * 80} for _ in range(5)],
+            "nearby_blocks": [{"id": "minecraft:stone", "at": [i, 64, 0]} for i in range(40)],
+        })
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": user_payload}]
+        valid_reply = {
+            "message": {"content": compact(dict(decision(), waypoint="", plan=[]))},
+            "done_reason": "stop",
+            "prompt_eval_count": 600,
+            "prompt_eval_duration": 100_000_000,
+            "eval_count": 40,
+            "eval_duration": 500_000_000,
+        }
+
+        class FakeResp:
+            def __init__(self, body_bytes):
+                self._b = body_bytes
+
+            def read(self, n=-1):
+                return self._b[:n] if n >= 0 else self._b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1. VRAM OOM at 16384 -> steps down to 8192, drops images, syncs optimizer, and succeeds.
+        sent_payloads = []
+
+        def fake_urlopen_oom(req, timeout=30):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            if len(sent_payloads) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "Internal Server Error", {},
+                    io.BytesIO(b'{"error":"CUDA error: out of memory"}'),
+                )
+            return FakeResp(compact(valid_reply).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_oom):
+            res = self.brain.inference(msgs, SCHEMA, "actor", images=["ZmFrZQ=="])
+        self.assertEqual(res["action"], "explore")
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertEqual(sent_payloads[0]["options"]["num_ctx"], 16384)
+        self.assertEqual(sent_payloads[1]["options"]["num_ctx"], 8192)
+        self.assertNotIn("images", sent_payloads[1]["messages"][-1])
+        self.assertEqual(self.brain.profile["context"], 8192)
+        self.assertEqual(self.brain.orchestrator.optimizer.num_ctx, 8192)
+
+        # 2. Prompt-too-long HTTP 400 -> tightens bpt/budget, compacts user message, drops images, and succeeds.
+        sent_payloads.clear()
+
+        def fake_urlopen_ctx(req, timeout=30):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            if len(sent_payloads) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {},
+                    io.BytesIO(b'{"error":"the input length exceeds the context length"}'),
+                )
+            return FakeResp(compact(valid_reply).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_ctx):
+            res2 = self.brain.inference(msgs, SCHEMA, "actor", images=["ZmFrZQ=="])
+        self.assertEqual(res2["action"], "explore")
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertLess(len(sent_payloads[1]["messages"][-1]["content"]), len(sent_payloads[0]["messages"][-1]["content"]))
+        self.assertLess(self.brain.profile["bytes_per_token"], 3.5)
+
+    def test_live_metrics_tightens_budget_on_context_saturation(self):
+        profile = {
+            "context": 8192,
+            "options": {"num_ctx": 8192},
+            "bytes_per_token": 3.5,
+            "prompt_tokens": 6800,
+            "prompt_bytes": 23800,
+            "actor_tokens": 576,
+            "plan_tokens": 2048,
+            "roles": {"actor": {"prompt_tokens": 6800, "prompt_bytes": 23800}},
+        }
+        payload = {
+            "prompt_eval_count": 7600,
+            "prompt_eval_duration": 1_000_000_000,
+            "eval_count": 200,
+            "eval_duration": 2_000_000_000,
+        }
+        self.brain._update_live_metrics(profile, 22000, payload, role="actor")
+        self.assertLess(profile["bytes_per_token"], 3.0)
+        self.assertLess(profile["roles"]["actor"]["prompt_bytes"], 23800)
+
+    def test_strategist_repair_and_scheduler_respect_tight_context_budget(self):
+        self.brain.profile = {
+            "context": 4096,
+            "prompt_tokens": 2400,
+            "prompt_bytes": 7500,
+            "compact_prompt_threshold_tokens": 1800,
+            "planner_mode": "always",
+            "options": {"num_ctx": 4096},
+            "roles": {
+                "actor": {"prompt_bytes": 7500, "num_predict": 512},
+                "strategist": {"prompt_bytes": 7500, "num_predict": 1024},
+            },
+        }
+        big_bad_code = "def skill():\n" + ("    x = 1\n" * 250) + "    for i in range(3):\n        pass\n    return idle()\n"
+        good_code = "def skill():\n    return explore()\n"
+        captured_repair = []
+
+        def fake_infer(messages, schema, role, **kwargs):
+            if not captured_repair:
+                captured_repair.append(messages)
+                return {"goal": "Gather wood", "reason": "Need logs", "code": big_bad_code}
+            captured_repair.append(messages)
+            self.assertLessEqual(
+                len(compact(messages).encode("utf-8")) + len(compact(PLAN_SCHEMA).encode("utf-8")),
+                7500,
+            )
+            return {"goal": "Gather wood", "reason": "Repaired", "code": good_code}
+
+        base_msgs = [
+            {"role": "system", "content": PLAN_SYSTEM_COMPACT},
+            {"role": "user", "content": compact({"position": [0, 64, 0], "retrieved_knowledge": [{"text": "k" * 1200}]})},
+        ]
+        with patch.object(self.brain, "inference", side_effect=fake_infer):
+            result = self.brain.think_plan(base_msgs)
+        self.assertEqual(len(captured_repair), 2)
+        self.assertIn("def skill", result["code"])
 
 
 if __name__ == "__main__":

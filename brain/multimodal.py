@@ -32,9 +32,12 @@ LFM_FAMILY_MODELS = [
 def warm_lfm_family(ollama_url="http://127.0.0.1:11434", timeout=5):
     """Pre-warms the full LFM3 family in Ollama concurrently with keep_alive if sufficient VRAM exists."""
     try:
-        from .modelprofile import detect_hardware
+        try:
+            from .modelprofile import detect_hardware
+        except ImportError:
+            from modelprofile import detect_hardware
         hw = detect_hardware()
-        vram = hw.get("gpu_vram_mib") or 0
+        vram = hw.get("vram_total_mib") or hw.get("gpu_vram_mib") or 0
     except Exception:
         vram = 0
 
@@ -46,7 +49,7 @@ def warm_lfm_family(ollama_url="http://127.0.0.1:11434", timeout=5):
         try:
             req = urllib.request.Request(
                 f"{ollama_url}/api/generate",
-                data=json.dumps({"model": model_name, "keep_alive": "24h"}).encode(),
+                data=json.dumps({"model": model_name, "keep_alive": "24h", "options": {"num_ctx": 4096}}).encode(),
                 headers={"Content-Type": "application/json"}
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -222,7 +225,7 @@ class VisionProcessor(threading.Thread):
                 "prompt": prompt,
                 "stream": False,
                 "keep_alive": "24h",
-                "options": {"num_predict": 48, "temperature": 0.2}
+                "options": {"num_ctx": 4096, "num_predict": 48, "temperature": 0.2}
             }
             img = sight.get("snapshot_png_base64")
             if not img and isinstance(obs, dict):
@@ -344,7 +347,7 @@ class AudioProcessor(threading.Thread):
                     "prompt": prompt,
                     "stream": False,
                     "keep_alive": "24h",
-                    "options": {"num_predict": 48, "temperature": 0.2}
+                    "options": {"num_ctx": 4096, "num_predict": 48, "temperature": 0.2}
                 }).encode(),
                 headers={"Content-Type": "application/json"}
             )
@@ -440,7 +443,7 @@ class OmniProcessor(threading.Thread):
                     "prompt": prompt,
                     "stream": False,
                     "keep_alive": "24h",
-                    "options": {"num_predict": 48, "temperature": 0.2}
+                    "options": {"num_ctx": 4096, "num_predict": 48, "temperature": 0.2}
                 }).encode(),
                 headers={"Content-Type": "application/json"}
             )

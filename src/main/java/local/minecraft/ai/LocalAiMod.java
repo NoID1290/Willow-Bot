@@ -438,7 +438,7 @@ public final class LocalAiMod implements ModInitializer {
         status = "Willow starting with " + model;
         if (OllamaService.isLfmFamily(model)) {
             server.getPlayerList().broadcastSystemMessage(
-                    Component.literal("Willow is starting with " + model + ". Running LFM3 Multimodal Family concurrently (Vision, Audio, Omni & Planning active simultaneously)..."), false);
+                    Component.literal("Willow is starting with " + model + ". LFM3 multimodal sensory pipeline active (Sight, Acoustic & Planning). Pre-warming model..."), false);
         } else if (model.toLowerCase(java.util.Locale.ROOT).contains("strata")) {
             server.getPlayerList().broadcastSystemMessage(
                     Component.literal("Willow is starting with " + model + ". High-performance STRATA Engine active with Sight & Acoustic perception!"), false);
@@ -455,17 +455,36 @@ public final class LocalAiMod implements ModInitializer {
         Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
     }
 
-    /** {num_ctx, num_thread} the brain used for this model in this world last time; zeros when unknown. */
+    /** {num_ctx, num_thread} the brain used for this model in this world last time; zeros when unknown or stale. */
     private int[] savedProfileRunnerOptions(String model) {
         Path profile = server.getWorldPath(LevelResource.ROOT).resolve("localai/model-profile.json");
         try {
             if (!Files.isRegularFile(profile)) return new int[]{0, 0};
             JsonObject saved = JsonParser.parseString(Files.readString(profile)).getAsJsonObject();
             if (!saved.has("model") || !model.equals(saved.get("model").getAsString())) return new int[]{0, 0};
+            ModelSettings currentSettings = modelSettings(model);
+            Integer currentCtx = currentSettings != null ? currentSettings.contextLength : null;
+            Integer savedSettingCtx = null;
+            if (saved.has("settings") && saved.get("settings").isJsonObject()) {
+                JsonObject s = saved.getAsJsonObject("settings");
+                if (s.has("contextLength") && s.get("contextLength").isJsonPrimitive()) {
+                    savedSettingCtx = s.get("contextLength").getAsInt();
+                }
+            }
             JsonObject options = saved.has("options") ? saved.getAsJsonObject("options") : new JsonObject();
+            int numThread = options.has("num_thread") ? options.get("num_thread").getAsInt() : 0;
+            if (currentCtx != null) {
+                int trained = saved.has("trained_context") && saved.get("trained_context").isJsonPrimitive()
+                        ? saved.get("trained_context").getAsInt() : currentCtx;
+                int boundedCtx = Math.max(512, Math.min(currentCtx, trained));
+                return new int[]{boundedCtx, numThread};
+            }
+            if (savedSettingCtx != null) {
+                // User cleared a previous manual context override; let Python autotune pick a fresh num_ctx.
+                return new int[]{0, 0};
+            }
             int numCtx = options.has("num_ctx") ? options.get("num_ctx").getAsInt()
                     : saved.has("context") ? saved.get("context").getAsInt() : 0;
-            int numThread = options.has("num_thread") ? options.get("num_thread").getAsInt() : 0;
             return new int[]{numCtx, numThread};
         } catch (IOException | RuntimeException e) {
             LOG.debug("No usable model profile for preload", e);

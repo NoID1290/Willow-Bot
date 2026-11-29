@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 DEFAULT_MODEL = "gemma4:12b-it-qat"
@@ -32,7 +33,8 @@ KV_BUDGET_BYTES = 8 * 1024 ** 3
 BYTES_PER_TOKEN = 3.5
 TEMPLATE_TOKENS = 256
 PROMPT_BYTES_CAP = 131072
-PROMPT_BYTES_MIN = 6000
+PROMPT_BYTES_MIN = 4096
+VISION_RESERVE_TOKENS = 256
 SETTING_KEYS = {
     "contextLength", "actorTokens", "planTokens", "temperature", "think", "vision",
     "strategistTemperature", "roles", "bounded_repetition",
@@ -142,13 +144,14 @@ def _number(value):
 
 
 def _round_tokens(value, low=256, high=16384, step=64):
+    if high < low:
+        low = high
     clamped = max(low, min(high, int(round(value))))
     return max(low, min(high, ((clamped + step // 2) // step) * step))
 
 
-@functools.lru_cache(maxsize=1)
 def detect_hardware():
-    """Detect real CPU, RAM, storage, and GPU VRAM using NVML ctypes with CLI/sysfs fallbacks."""
+    """Detect real CPU, RAM, storage, and live GPU VRAM using NVML ctypes with CLI/sysfs fallbacks."""
     hw = {
         "os_release": "",
         "kernel": "",
@@ -398,6 +401,40 @@ def fetch_model_weights_mib(model, show=None, ollama="http://127.0.0.1:11434", t
     return weights_mib, ps_vram_mib, source
 
 
+def fetch_ps_model_info(model, ollama="http://127.0.0.1:11434", timeout=4):
+    """Return live /api/ps runtime stats for `model` (total MiB, GPU VRAM MiB, gpu_ratio, context_length), or None."""
+    if not model or "strata" in model.lower():
+        return None
+    try:
+        with urllib.request.urlopen(ollama + "/api/ps", timeout=timeout) as resp:
+            ps = json.loads(resp.read(262_144))
+        target = model.lower()
+        fallback = None
+        for entry in ps.get("models", []):
+            if not isinstance(entry, dict):
+                continue
+            ename = str(entry.get("name") or entry.get("model") or "").lower()
+            exact = ename == target
+            prefix = ename.split(":")[0] == target.split(":")[0]
+            if not (exact or prefix):
+                continue
+            size_b = int(entry.get("size") or 0)
+            vram_b = int(entry.get("size_vram") or 0)
+            ctx_len = int(entry.get("context_length") or 0)
+            info = {
+                "size_mib": int(round(size_b / (1024 ** 2))) if size_b > 0 else 0,
+                "size_vram_mib": int(round(vram_b / (1024 ** 2))) if vram_b > 0 else 0,
+                "gpu_ratio": (vram_b / size_b) if size_b > 0 else 1.0,
+                "context_length": ctx_len,
+            }
+            if exact:
+                return info
+            fallback = info
+        return fallback
+    except Exception:
+        return None
+
+
 def derive_timeouts(prompt_tokens, actor_tokens, plan_tokens, prompt_tps, gen_tps, is_strata=False):
     """Derive all timeouts and intervals from measured prompt_tps and gen_tps with safety margins."""
     eff_prompt_tps = max(float(prompt_tps or 400.0), 25.0)
@@ -605,6 +642,8 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
     )
     if is_strata and not capabilities:
         capabilities = ["completion", "vision", "tools", "thinking"]
+    if capabilities and "embedding" in capabilities and "completion" not in capabilities and not is_lfm and not is_strata:
+        raise ValueError("Selected model is an embedding model and does not support text generation")
     if capabilities and not any(c in capabilities for c in ("completion", "vision", "audio", "multimodal", "tools")) and not is_lfm and not is_strata:
         raise ValueError("Selected model does not support text generation or multimodal interaction")
     info = show.get("model_info") or {}
@@ -637,8 +676,20 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         # small local cache; full attention occurs in ~1/4 to 1/6 of layers.
         full_layers = max(1, layers // 4) if layers else 4
     pattern = info.get(f"{arch}.attention.sliding_window_pattern")
+    swa_kv_bytes = 0
     if isinstance(pattern, list) and pattern:
         full_layers = sum(1 for sliding in pattern if not sliding) or full_layers
+        swa_layers = sum(1 for sliding in pattern if sliding)
+        swa_window = int(field("attention.sliding_window") or 0)
+        if swa_layers > 0 and swa_window > 0:
+            if isinstance(raw_kv_heads, list):
+                nz = [v for v in raw_kv_heads if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+                swa_kv_heads = max(nz) if nz else kv_heads
+            else:
+                swa_kv_heads = kv_heads
+            swa_k = field("attention.key_length_swa") or key_length
+            swa_v = field("attention.value_length_swa") or value_length
+            swa_kv_bytes = int(swa_layers * swa_kv_heads * (swa_k + swa_v) * 2 * swa_window)
     elif field("attention.sliding_window") and layers:
         # Typical interleaved local/global attention keeps a full cache in about one layer in six.
         full_layers = max(1, layers // 6)
@@ -672,13 +723,18 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
     kv_cache_type = str(hw.get("kv_cache_type") or os.environ.get("OLLAMA_KV_CACHE_TYPE") or "f16").lower()
     if hw_mode and kv_cache_type in ("q8_0", "q8"):
         eff_kv_per_token = kv_per_token // 2
+        eff_swa_kv_bytes = swa_kv_bytes // 2
     elif hw_mode and kv_cache_type in ("q4_0", "q4"):
         eff_kv_per_token = kv_per_token // 4
+        eff_swa_kv_bytes = swa_kv_bytes // 4
     else:
         eff_kv_per_token = kv_per_token
+        eff_swa_kv_bytes = swa_kv_bytes
 
     if hw_mode:
         kv_budget_bytes = free_kv_budget_mib * (1024 ** 2)
+        vision_vram_bytes = (512 * (1024 ** 2)) if (not is_strata and (field("vision.block_count") or 0) > 0) else 0
+        kv_usable_bytes = max(0, kv_budget_bytes - eff_swa_kv_bytes - vision_vram_bytes)
         context_cap = min(DEFAULT_CONTEXT_CAP, int(preset.get("max_context", DEFAULT_CONTEXT_CAP)))
         if is_lfm:
             context_cap = min(context_cap, 16384)
@@ -688,6 +744,7 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         )
     else:
         kv_budget_bytes = KV_BUDGET_BYTES
+        kv_usable_bytes = KV_BUDGET_BYTES
         context_cap = 16384 if is_lfm else DEFAULT_CONTEXT_CAP
         sources["context"] = "model_metadata_cap"
 
@@ -700,18 +757,27 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         measured_bpt = BYTES_PER_TOKEN
     if measured_bpt <= 0:
         measured_bpt = BYTES_PER_TOKEN
-    measured_bpt = max(2.5, min(5.5, measured_bpt))
+    measured_bpt = max(1.8, min(5.5, measured_bpt))
     sources["bytes_per_token"] = "measured_ollama_eval" if "bytes_per_token" in bench else "default_3.5"
     sources["throughput"] = "measured_benchmark" if "gen_tps" in bench else "architecture_estimate"
 
+    min_ctx = max(512, min(MIN_CONTEXT, trained))
     auto_context = min(trained, context_cap)
-    while eff_kv_per_token and auto_context > MIN_CONTEXT and eff_kv_per_token * auto_context > kv_budget_bytes:
+    while eff_kv_per_token and auto_context > min_ctx and eff_kv_per_token * auto_context > kv_usable_bytes:
         auto_context //= 2
+
+    verified_ctx = bench.get("verified_context")
+    if isinstance(verified_ctx, int) and verified_ctx >= min_ctx:
+        auto_context = min(auto_context, verified_ctx)
 
     if "contextLength" in settings:
         context = min(settings["contextLength"], trained, MAX_CONTEXT)
-        context = max(context, min(MIN_CONTEXT, trained))
-        sources["context"] = "user_settings"
+        context = max(context, min_ctx)
+        if bench.get("context_forced") and isinstance(verified_ctx, int) and verified_ctx >= min_ctx and verified_ctx < context:
+            context = verified_ctx
+            sources["context"] = f"user_settings_clamped_by_vram({settings['contextLength']}->{context})"
+        else:
+            sources["context"] = "user_settings"
     elif hw_mode:
         # Choose ONE shared num_ctx for both roles (start at 16384, computed as max(prompt tokens + output cap)
         # plus about 20% headroom, rounded to a power of two, capped at the trained context and hardware budget).
@@ -721,10 +787,13 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         # Start at 16384 (or preset max_context if higher such as high_vram 32k)
         base_ctx = max(16384, int(preset.get("max_context", 16384)))
         derived_ctx = max(base_ctx, power2_ctx)
-        context = max(MIN_CONTEXT, min(derived_ctx, auto_context, trained, MAX_CONTEXT))
-        while eff_kv_per_token and context > MIN_CONTEXT and eff_kv_per_token * context > kv_budget_bytes:
+        context = max(min_ctx, min(derived_ctx, auto_context, trained, MAX_CONTEXT))
+        while eff_kv_per_token and context > min_ctx and eff_kv_per_token * context > kv_usable_bytes:
             context //= 2
-        sources["context"] = f"shared_role_context(needed={needed_tokens}tok -> power2={power2_ctx}, clamped={context})"
+        if bench.get("context_stepdown_reason"):
+            sources["context"] = f"live_vram_fit({bench['context_stepdown_reason']}, clamped={context})"
+        else:
+            sources["context"] = f"shared_role_context(needed={needed_tokens}tok -> power2={power2_ctx}, clamped={context})"
     else:
         context = auto_context
         sources["context"] = "model_metadata_cap"
@@ -770,13 +839,16 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         # Actor JSON schema responses are 60-140 tokens (~260-520 bytes).
         # Size actor_tokens to gen_tps * target_actor_s * 3.5x safety margin so done_reason=="length" never happens.
         if actor_thinking:
-            auto_actor = _round_tokens(measured_gen_tps * max(target_actor_s * 8.0, 20.0), low=1536, high=min(4096, context // 2))
+            actor_low = 1024 if context <= 4096 else 1536
+            auto_actor = _round_tokens(measured_gen_tps * max(target_actor_s * 8.0, 20.0), low=actor_low, high=min(4096, context // 2))
         else:
             auto_actor = _round_tokens(measured_gen_tps * target_actor_s * 3.5, low=384, high=min(1024, context // 4))
         if strat_thinking:
-            # Reasoning traces for skill code routinely exceed 1500 tokens; a smaller cap just forces the
-            # think=False fallback on every call.
-            auto_plan = _round_tokens(measured_gen_tps * max(target_plan_s * 2.0, 30.0), low=2048, high=min(4096, context // 2))
+            # Reasoning traces for skill code routinely exceed 1500 tokens on >=8k contexts;
+            # on 4k contexts keep output bounded so prompt observation still has >=2k tokens.
+            plan_low = 1024 if context <= 4096 else 2048
+            plan_high = min(1536, context // 2) if context <= 4096 else min(4096, context // 2)
+            auto_plan = _round_tokens(measured_gen_tps * max(target_plan_s * 2.0, 30.0), low=plan_low, high=plan_high)
         else:
             auto_plan = _round_tokens(measured_gen_tps * target_plan_s * 1.2, low=768, high=min(2048, context // 4))
         sources["actor_tokens"] = f"latency_formula(gen_tps={measured_gen_tps:.1f} * target={target_actor_s}s, think={actor_thinking})"
@@ -787,7 +859,7 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         sources["actor_tokens"] = "lfm_default"
         sources["plan_tokens"] = "lfm_default"
     elif thinking:
-        auto_actor = auto_plan = min(8192, max(2048, context // 4))
+        auto_actor = auto_plan = min(8192, max(1024 if context <= 4096 else 2048, context // 4))
         sources["actor_tokens"] = "thinking_default"
         sources["plan_tokens"] = "thinking_default"
     else:
@@ -804,13 +876,35 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
     if "planTokens" in settings:
         sources["plan_tokens"] = "user_settings"
 
+    multimodal_caps = {
+        "text": "completion" in capabilities or is_lfm or is_strata,
+        "vision": "vision" in capabilities or any(v in model.lower() for v in ("vl", "vision", "omni", "strata")),
+        "audio": "audio" in capabilities or any(a in model.lower() for a in ("audio", "omni")),
+        "omni": "omni" in model.lower() or ("vision" in capabilities and "audio" in capabilities) or is_strata,
+        "decision": any(d in model.lower() for d in ("d1", "decision", "strata")),
+    }
+    vision_setting = settings.get("vision", "auto")
+    if vision_setting == "on":
+        vision_enabled = bool(multimodal_caps["vision"])
+    elif vision_setting == "off":
+        vision_enabled = False
+    else:
+        # Enable direct image input when the model supports vision and VRAM budget has >= 512 MiB
+        # for KV + vision (in addition to the 1024 MiB safety_margin_mib already reserved).
+        vision_enabled = bool(multimodal_caps["vision"]) and (
+            not hw_mode or (preset_name != "low_vram" and free_kv_budget_mib >= 512)
+        )
+
     # Decompose output reserve into pure JSON output tokens + thinking reserve + safety margin:
     # prompt_tokens = context - output_tokens - thinking_reserve - safety_margin
     any_thinking = thinking or actor_thinking or strat_thinking
     total_output_reserve = max(actor_tokens, plan_tokens)
     json_output_tokens = min(1024, total_output_reserve) if any_thinking else total_output_reserve
     thinking_reserve_tokens = max(0, total_output_reserve - json_output_tokens) if any_thinking else 0
-    safety_margin_tokens = TEMPLATE_TOKENS if not hw_mode else max(TEMPLATE_TOKENS, min(1024, context // 32))
+    vision_reserve = VISION_RESERVE_TOKENS if (hw_mode and vision_enabled) else 0
+    safety_margin_tokens = (
+        TEMPLATE_TOKENS if not hw_mode else max(TEMPLATE_TOKENS, min(1024, context // 32)) + vision_reserve
+    )
     prompt_tokens = context - json_output_tokens - thinking_reserve_tokens - safety_margin_tokens
     prompt_bytes = int(min(PROMPT_BYTES_CAP, prompt_tokens * measured_bpt))
     if prompt_bytes < PROMPT_BYTES_MIN:
@@ -854,25 +948,6 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
         sources["temperature"] = "strata_default"
     else:
         sources["temperature"] = "modelfile_default"
-
-    multimodal_caps = {
-        "text": "completion" in capabilities or is_lfm or is_strata,
-        "vision": "vision" in capabilities or any(v in model.lower() for v in ("vl", "vision", "omni", "strata")),
-        "audio": "audio" in capabilities or any(a in model.lower() for a in ("audio", "omni")),
-        "omni": "omni" in model.lower() or ("vision" in capabilities and "audio" in capabilities) or is_strata,
-        "decision": any(d in model.lower() for d in ("d1", "decision", "strata")),
-    }
-    vision_setting = settings.get("vision", "auto")
-    if vision_setting == "on":
-        vision_enabled = bool(multimodal_caps["vision"])
-    elif vision_setting == "off":
-        vision_enabled = False
-    else:
-        # Enable direct image input when the model supports vision and VRAM budget has >= 512 MiB
-        # for KV + vision (in addition to the 1024 MiB safety_margin_mib already reserved).
-        vision_enabled = bool(multimodal_caps["vision"]) and (
-            not hw_mode or (preset_name != "low_vram" and free_kv_budget_mib >= 512)
-        )
 
     timeouts = derive_timeouts(
         prompt_tokens=min(prompt_tokens, 6000),
@@ -955,12 +1030,14 @@ def build(model, show, settings=None, hardware=None, benchmark=None):
     actor_timeout = int(actor_override.get("timeout", timeouts["actor_timeout"]))
     strat_timeout = int(strat_override.get("timeout", timeouts["plan_timeout"]))
 
-    # Token/byte calculations per role
-    actor_safety = TEMPLATE_TOKENS if not hw_mode else max(TEMPLATE_TOKENS, min(1024, context // 32))
+    # Token/byte calculations per role (reserve template + tokenization variance + image tokens on actor)
+    actor_safety = (
+        TEMPLATE_TOKENS if not hw_mode else max(TEMPLATE_TOKENS, min(1024, context // 16)) + vision_reserve
+    )
     actor_prompt_tokens = max(512, context - actor_output - actor_safety)
     actor_prompt_bytes = int(min(PROMPT_BYTES_CAP, actor_prompt_tokens * measured_bpt))
 
-    strat_safety = TEMPLATE_TOKENS if not hw_mode else max(TEMPLATE_TOKENS, min(1024, context // 32))
+    strat_safety = TEMPLATE_TOKENS if not hw_mode else max(TEMPLATE_TOKENS, min(1024, context // 16))
     strat_json_output = min(1024, strat_output) if strat_thinking else strat_output
     strat_think_rsv = max(0, strat_output - strat_json_output) if strat_thinking else 0
     strat_prompt_tokens = max(512, context - strat_json_output - strat_think_rsv - strat_safety)
@@ -1134,12 +1211,18 @@ def benchmark_model(model, ollama="http://127.0.0.1:11434", show=None, context=1
         },
     }
     caps = (show or {}).get("capabilities") or []
+    bench_options = {"num_ctx": context, "num_predict": 192, "num_thread": num_thread, "temperature": 0.2}
+    show_defaults = modelfile_parameters((show or {}).get("parameters"))
+    if isinstance(show_defaults.get("repeat_last_n"), (int, float)) and show_defaults["repeat_last_n"] < 0:
+        bench_options["repeat_last_n"] = 64
+    if isinstance(show_defaults.get("top_k"), (int, float)) and show_defaults["top_k"] < 0:
+        bench_options["top_k"] = 0
     body = {
         "model": model,
         "stream": False,
         "keep_alive": "15m",
         "format": schema,
-        "options": {"num_ctx": context, "num_predict": 192, "num_thread": num_thread, "temperature": 0.2},
+        "options": bench_options,
         "messages": [
             {"role": "system", "content": sys_msg},
             {"role": "user", "content": user_msg},
@@ -1170,7 +1253,7 @@ def benchmark_model(model, ollama="http://127.0.0.1:11434", show=None, context=1
         return {
             "prompt_tps": round(prompt_tps, 1),
             "gen_tps": round(gen_tps, 1),
-            "bytes_per_token": round(max(2.5, min(5.5, bpt)), 3),
+            "bytes_per_token": round(max(1.8, min(5.5, bpt)), 3),
             "prompt_eval_count": p_tok,
             "eval_count": g_tok,
             "done_reason": data.get("done_reason", "stop"),
@@ -1180,6 +1263,22 @@ def benchmark_model(model, ollama="http://127.0.0.1:11434", show=None, context=1
             "weights_source": weight_src,
             "source": "ollama_live_benchmark",
         }
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = exc.read(4096).decode("utf-8", "replace").strip()
+        except Exception:
+            err_body = ""
+        err_summary = f"HTTP {exc.code}: {err_body}" if err_body else f"HTTP {exc.code}"
+        return {
+            "prompt_tps": 960.0 if "12b" in model.lower() else 1800.0,
+            "gen_tps": 48.5 if "12b" in model.lower() else 85.0,
+            "bytes_per_token": BYTES_PER_TOKEN,
+            "model_weights_mib": weights_mib,
+            "ps_vram_mib": ps_vram_mib,
+            "weights_source": weight_src,
+            "error": err_summary[:240],
+            "source": f"fallback({err_summary[:100]})",
+        }
     except Exception as exc:
         return {
             "prompt_tps": 960.0 if "12b" in model.lower() else 1800.0,
@@ -1188,12 +1287,13 @@ def benchmark_model(model, ollama="http://127.0.0.1:11434", show=None, context=1
             "model_weights_mib": weights_mib,
             "ps_vram_mib": ps_vram_mib,
             "weights_source": weight_src,
+            "error": str(exc)[:240],
             "source": f"fallback({str(exc)[:80]})",
         }
 
 
 def autotune(model, ollama="http://127.0.0.1:11434", settings=None, show=None, run_benchmark=True, save_path=None):
-    """Detect hardware, fetch model metadata, run a quick live benchmark, and return/save the tuned profile."""
+    """Detect hardware, fetch model metadata, run a quick live benchmark, and verify GPU VRAM fit."""
     hw = detect_hardware()
     if show is None:
         show = fetch_show(model, ollama=ollama, timeout=10)
@@ -1202,22 +1302,107 @@ def autotune(model, ollama="http://127.0.0.1:11434", settings=None, show=None, r
     hw["ps_vram_mib"] = ps_vram_mib
     hw["weights_source"] = weight_src
     prelim = build(model, show, settings=settings, hardware=hw)
-    if run_benchmark:
-        load_s = warm_load(model, ollama=ollama, context=prelim["context"],
-                           num_thread=prelim["options"]["num_thread"], timeout=120)
-        bench = benchmark_model(
-            model,
-            ollama=ollama,
-            show=show,
-            context=prelim["context"],
-            num_thread=prelim["options"]["num_thread"],
-            timeout=40,
+    if run_benchmark and not prelim.get("is_strata"):
+        min_ctx = max(512, min(MIN_CONTEXT, int(prelim.get("trained_context") or MIN_CONTEXT)))
+        candidate_ctx = int(prelim["context"])
+        num_thread = prelim["options"]["num_thread"]
+        user_locked_ctx = isinstance(settings, dict) and settings.get("contextLength") is not None
+        has_real_gpu = (
+            hw.get("gpu_source") in ("nvml", "nvidia-smi", "sysfs_drm")
+            and int(hw.get("vram_total_mib") or 0) >= 8192
         )
-        bench["load_s"] = load_s
+        bench = None
+        last_reason = ""
+        forced_stepdown = False
+        for _attempt in range(4):
+            load_s = warm_load(model, ollama=ollama, context=candidate_ctx,
+                               num_thread=num_thread, timeout=120)
+            bench = benchmark_model(
+                model,
+                ollama=ollama,
+                show=show,
+                context=candidate_ctx,
+                num_thread=num_thread,
+                timeout=40,
+            )
+            bench["load_s"] = load_s
+            ps_info = fetch_ps_model_info(model, ollama=ollama, timeout=3)
+            if ps_info:
+                if ps_info["size_vram_mib"]:
+                    bench["ps_vram_mib"] = ps_info["size_vram_mib"]
+                bench["ps_total_mib"] = ps_info["size_mib"]
+                bench["gpu_ratio"] = ps_info["gpu_ratio"]
+                bench["ps_context_length"] = ps_info["context_length"]
+
+            err_txt = f"{bench.get('error', '')} {bench.get('source', '')}".lower()
+            is_ctx_or_oom = any(tok in err_txt for tok in (
+                "context", "too large", "too big", "out of memory", "cuda", "oom", "alloc", "vram",
+            ))
+            load_failed = (load_s is None) or str(bench.get("source", "")).startswith("fallback(")
+            ollama_clamped = (
+                ps_info is not None
+                and ps_info["context_length"] > 0
+                and ps_info["context_length"] < candidate_ctx
+            )
+            gpu_spill = (
+                ps_info is not None
+                and ps_info["size_mib"] > 0
+                and ps_info["gpu_ratio"] < 0.98
+            )
+            severe_slowdown = (
+                bench.get("source") == "ollama_live_benchmark"
+                and float(bench.get("prompt_tps") or 0) < 120.0
+                and has_real_gpu
+            )
+
+            if ollama_clamped:
+                adopted = max(min_ctx, min(candidate_ctx, ps_info["context_length"]))
+                bench["verified_context"] = adopted
+                bench["context_forced"] = True
+                bench["context_stepdown_reason"] = f"ollama_clamped({candidate_ctx}->{adopted})"
+                break
+
+            needs_stepdown = (
+                load_failed
+                or ((not user_locked_ctx or is_ctx_or_oom) and (gpu_spill or severe_slowdown))
+            )
+            if needs_stepdown and candidate_ctx > min_ctx:
+                if load_failed:
+                    last_reason = f"load_or_bench_failed@{candidate_ctx}"
+                    forced_stepdown = True
+                elif gpu_spill:
+                    last_reason = f"gpu_spill@{candidate_ctx}(gpu={ps_info['gpu_ratio']:.0%})"
+                else:
+                    last_reason = f"slow_prompt_tps@{candidate_ctx}({bench.get('prompt_tps')}tps)"
+                if is_ctx_or_oom:
+                    forced_stepdown = True
+                next_ctx = max(min_ctx, candidate_ctx // 2)
+                if next_ctx == candidate_ctx:
+                    break
+                candidate_ctx = next_ctx
+                continue
+
+            bench["verified_context"] = candidate_ctx
+            if last_reason:
+                bench["context_stepdown_reason"] = last_reason
+            if forced_stepdown:
+                bench["context_forced"] = True
+            break
+        else:
+            if bench is not None:
+                bench["verified_context"] = candidate_ctx
+                if last_reason:
+                    bench["context_stepdown_reason"] = last_reason
+                if forced_stepdown:
+                    bench["context_forced"] = True
         # The VRAM sample taken before loading stays authoritative for the Minecraft share; only the
         # free-memory figure is refreshed for display.
         hw_after = detect_hardware()
         hw["vram_free_after_load_mib"] = hw_after["vram_free_mib"]
+    elif run_benchmark and prelim.get("is_strata"):
+        bench = benchmark_model(model, ollama=ollama, show=show, context=prelim["context"],
+                                num_thread=prelim["options"]["num_thread"], timeout=40)
+        bench["load_s"] = None
     else:
         bench = {
             "model_weights_mib": weights_mib,

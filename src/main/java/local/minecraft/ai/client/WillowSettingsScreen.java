@@ -105,7 +105,7 @@ public final class WillowSettingsScreen extends Screen {
         int x = center + 100;
         int y = top + 28;
         context = field(x, y, "Context length", contextValue,
-                "Tokens of context (num_ctx). Blank = auto: the model's trained length, capped at 32768.");
+                "Tokens of context (num_ctx). Blank = auto: sized to GPU VRAM & live fit check.");
         actor = field(x, y + 22, "Actor output", actorValue,
                 "Max tokens per action decision. Thinking models need room to reason; others answer in ~100.");
         plan = field(x, y + 44, "Strategist output", planValue,

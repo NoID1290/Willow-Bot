@@ -91,10 +91,11 @@ def _cosine_similarity(vec_a, vec_b):
     return dot / (norm_a * norm_b)
 
 
-EMBEDDING_MODELS = ("qwen3-embedding:0.6b", "nomic-embed-text-v2-moe:latest", "nomic-embed-text", "all-minilm")
+EMBEDDING_MODELS = ("nomic-embed-text-v2-moe:latest", "nomic-embed-text", "all-minilm", "mxbai-embed-large", "qwen3-embedding:0.6b")
 _EMBED_PROBE_TTL = 600.0
+_EMBED_BACKOFF_S = 60.0
 _EMBED_CACHE_MAX = 512
-_embed_state = {"model": None, "checked": 0.0, "cache": {}, "lock": threading.Lock()}
+_embed_state = {"model": None, "checked": 0.0, "backoff_until": 0.0, "cache": {}, "lock": threading.Lock()}
 
 
 def _embedding_model(ollama, timeout=1.5):
@@ -108,12 +109,22 @@ def _embedding_model(ollama, timeout=1.5):
     found = None
     try:
         with urllib.request.urlopen(f"{ollama}/api/tags", timeout=timeout) as resp:
-            names = {str(m.get("name") or m.get("model") or "").lower()
-                     for m in json.loads(resp.read(1_048_576)).get("models", [])}
+            by_lower = {}
+            for m in json.loads(resp.read(1_048_576)).get("models", []):
+                if not isinstance(m, dict) or m.get("remote_host") or m.get("remote_model"):
+                    continue
+                name = str(m.get("name") or m.get("model") or "").strip()
+                if name and "cloud" not in name.lower():
+                    by_lower[name.lower()] = name
         for candidate in EMBEDDING_MODELS:
-            base = candidate.split(":")[0]
-            if candidate in names or any(n == base or n.startswith(base + ":") for n in names):
-                found = candidate
+            c_low = candidate.lower()
+            if c_low in by_lower:
+                found = by_lower[c_low]
+                break
+            base = c_low.split(":")[0]
+            match = next((orig for low, orig in by_lower.items() if low == base or low.startswith(base + ":")), None)
+            if match:
+                found = match
                 break
     except Exception:
         found = None
@@ -124,6 +135,10 @@ def _embedding_model(ollama, timeout=1.5):
 
 def _get_embedding(text, ollama="http://127.0.0.1:11434", timeout=2):
     """Embedding vector from the locally installed embedding model, memoized per text, or None."""
+    now = time.monotonic()
+    with _embed_state["lock"]:
+        if now < _embed_state.get("backoff_until", 0.0):
+            return None
     model = _embedding_model(ollama)
     if not model:
         return None
@@ -133,7 +148,13 @@ def _get_embedding(text, ollama="http://127.0.0.1:11434", timeout=2):
     if cached is not None:
         return cached
     try:
-        req_data = json.dumps({"model": model, "input": text[:512], "keep_alive": "10m"}).encode("utf-8")
+        req_data = json.dumps({
+            "model": model,
+            "input": text[:512],
+            "keep_alive": "2m",
+            "truncate": True,
+            "options": {"num_gpu": 0, "num_ctx": 512},
+        }).encode("utf-8")
         req = urllib.request.Request(f"{ollama}/api/embed", data=req_data,
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -142,6 +163,8 @@ def _get_embedding(text, ollama="http://127.0.0.1:11434", timeout=2):
         vector = vectors[0] if isinstance(vectors, list) and vectors and isinstance(vectors[0], list) else None
     except Exception:
         vector = None
+        with _embed_state["lock"]:
+            _embed_state["backoff_until"] = time.monotonic() + _EMBED_BACKOFF_S
     if vector is None:
         return None
     with _embed_state["lock"]:

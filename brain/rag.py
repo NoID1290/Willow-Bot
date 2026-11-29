@@ -25,6 +25,7 @@ import sqlite3
 import threading
 import time
 from urllib.parse import urlparse
+import urllib.error
 import urllib.request
 
 from experience import inventory
@@ -42,8 +43,9 @@ DEFAULT_EMBED_MODELS = (
 
 MAX_RAG_CHUNKS = 4000
 MAX_CHUNK_CHARS = 480
-EMBED_BATCH_SIZE = 16
+EMBED_BATCH_SIZE = 8
 EMBED_PROBE_TTL_S = 600.0
+EMBED_BACKOFF_S = 60.0
 QUERY_CACHE_MAX = 128
 MIN_COSINE_SCORE = 0.22
 MIN_BM25_SCORE = 0.50
@@ -259,7 +261,9 @@ class LocalEmbedder:
         ollama: str = "http://127.0.0.1:11434",
         preferred_model: str = "",
         keep_alive: str = "2m",
-        timeout: float = 8.0,
+        timeout: float = 15.0,
+        cpu_only: bool = True,
+        embed_num_ctx: int = 512,
     ):
         if not is_loopback_url(ollama):
             raise ValueError(f"RAG embedder requires a loopback Ollama URL (127.0.0.1/localhost), got: {ollama!r}")
@@ -267,9 +271,12 @@ class LocalEmbedder:
         self.preferred_model = (preferred_model or "").strip()
         self.keep_alive = keep_alive
         self.timeout = float(timeout)
+        self.cpu_only = bool(cpu_only)
+        self.embed_num_ctx = max(256, int(embed_num_ctx))
         self._lock = threading.Lock()
         self._resolved_model: str | None = None
         self._checked_at: float = 0.0
+        self._backoff_until: float = 0.0
         self._query_cache: dict[tuple[str, str], tuple[bytes, int, float]] = {}
 
     def resolve_model(self, force: bool = False) -> str | None:
@@ -326,34 +333,80 @@ class LocalEmbedder:
             LOG.info("RAG local embedding model verified: %s", found)
         return found
 
+    def _post_embed(self, body: dict) -> list[list[float] | None] | None:
+        payload = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.ollama}/api/embed",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read(4_194_304))
+        vectors = data.get("embeddings")
+        inputs = body.get("input") or []
+        if isinstance(vectors, list) and len(vectors) == len(inputs):
+            return [v if isinstance(v, list) and v else None for v in vectors]
+        return None
+
     def embed_batch(self, texts: list[str]) -> tuple[str | None, list[list[float] | None]]:
         """Embed a batch of strings via local Ollama /api/embed. Returns (model_used, vectors)."""
         if not texts:
             return None, []
+        now = time.monotonic()
+        with self._lock:
+            if now < self._backoff_until:
+                return self._resolved_model, [None] * len(texts)
         model = self.resolve_model()
         if not model:
             return None, [None] * len(texts)
 
         clipped = [t[:MAX_CHUNK_CHARS] for t in texts]
-        payload = json.dumps({
+        body: dict = {
             "model": model,
             "input": clipped,
             "keep_alive": self.keep_alive,
-        }).encode("utf-8")
+            "truncate": True,
+        }
+        if self.cpu_only:
+            # Keep embedding model off GPU VRAM so it never evicts or contends with the main LLM.
+            body["options"] = {"num_gpu": 0, "num_ctx": self.embed_num_ctx}
         try:
-            req = urllib.request.Request(
-                f"{self.ollama}/api/embed",
-                data=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read(4_194_304))
-            vectors = data.get("embeddings")
-            if isinstance(vectors, list) and len(vectors) == len(clipped):
-                out = [v if isinstance(v, list) and v else None for v in vectors]
+            out = self._post_embed(body)
+            if out is not None:
                 return model, out
+        except urllib.error.HTTPError as exc:
+            err_detail = ""
+            try:
+                err_detail = exc.read(1024).decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+            if exc.code in (400, 500):
+                # Retry once with shorter slices and without options if the runner rejected options or batch length.
+                try:
+                    fallback_body = {
+                        "model": model,
+                        "input": [t[:320] for t in clipped],
+                        "keep_alive": self.keep_alive,
+                        "truncate": True,
+                    }
+                    out = self._post_embed(fallback_body)
+                    if out is not None:
+                        return model, out
+                except Exception as retry_exc:
+                    err_detail = f"{err_detail}; retry={retry_exc}"
+            LOG.warning(
+                "RAG /api/embed HTTP %s for model=%s (%s); falling back to BM25 for %.0fs",
+                exc.code, model, err_detail[:180], EMBED_BACKOFF_S,
+            )
+            with self._lock:
+                self._backoff_until = time.monotonic() + EMBED_BACKOFF_S
         except Exception as exc:
-            LOG.debug("RAG /api/embed failed for model=%s: %s", model, exc)
+            LOG.warning(
+                "RAG /api/embed failed for model=%s (%s); falling back to BM25 for %.0fs",
+                model, exc, EMBED_BACKOFF_S,
+            )
+            with self._lock:
+                self._backoff_until = time.monotonic() + EMBED_BACKOFF_S
         return model, [None] * len(texts)
 
     def embed_query(self, query: str) -> tuple[str | None, array | None]:
@@ -392,7 +445,8 @@ class WorldRAG:
         embed_model: str = "",
         knowledge_dirs: list[Path | str] | None = None,
         embed_keep_alive: str = "2m",
-        embed_timeout: float = 8.0,
+        embed_timeout: float = 15.0,
+        cpu_only: bool = True,
     ):
         if not is_loopback_url(ollama):
             raise ValueError(f"RAG requires a loopback Ollama URL, got: {ollama!r}")
@@ -403,6 +457,7 @@ class WorldRAG:
             preferred_model=embed_model,
             keep_alive=embed_keep_alive,
             timeout=embed_timeout,
+            cpu_only=cpu_only,
         )
         self.knowledge_dirs: list[Path] = [Path(d) for d in (knowledge_dirs or []) if d]
         self._last_sync_at = 0.0
@@ -437,6 +492,7 @@ class WorldRAG:
             with self.embedder._lock:
                 self.embedder._checked_at = 0.0
                 self.embedder._resolved_model = None
+                self.embedder._backoff_until = 0.0
 
     # ---- indexing & staleness sync -------------------------------------------------------
 
@@ -705,6 +761,8 @@ class WorldRAG:
                             updates,
                         )
                     embedded_count += len(updates)
+                else:
+                    break
 
         self._last_sync_at = time.monotonic()
         return {

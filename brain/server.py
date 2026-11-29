@@ -616,7 +616,7 @@ def action_schema(observation):
             continue
         branch = json.loads(compact(SCHEMA))
         branch["properties"]["action"]["enum"] = [action]
-        branch["properties"]["target"]["enum"] = action_targets(observation, action)
+        branch["properties"]["target"] = {"type": "string", "enum": action_targets(observation, action)}
         if action == "place":
             for site in observation["crafting"]["placement_sites"][:4]:
                 positioned = json.loads(compact(branch))
@@ -627,11 +627,35 @@ def action_schema(observation):
             branches.append(branch)
     schema["properties"]["action"]["enum"] = [action for action in available if action not in TARGET_ACTIONS]
     if schema["properties"]["action"]["enum"]:
-        schema["properties"]["target"]["enum"] = [""]
+        schema["properties"]["target"] = {"type": "string", "enum": [""]}
         branches.append(schema)
     if not branches:
         raise DecisionRejected("No unblocked actions are currently available; waiting for the situation or cooldowns to change")
-    return branches[0] if len(branches) == 1 else {"oneOf": branches}
+    if len(branches) == 1:
+        return branches[0]
+    # Deduplicate shared subschemas across branches so multi-action schemas stay compact on 4k/8k contexts.
+    defs = {
+        "step": json.loads(compact(STEP)),
+        "int": {"type": "integer"},
+        "s": {"type": "string", "maxLength": DECISION_LIMITS["goal"]},
+        "w": {"type": "string", "maxLength": DECISION_LIMITS["waypoint"]},
+        "p": {"type": "array", "maxItems": DECISION_LIMITS["plan"], "items": {"$ref": "#/$defs/step"}},
+    }
+    for branch in branches:
+        props = branch.get("properties")
+        if not isinstance(props, dict):
+            continue
+        for axis in ("x", "y", "z"):
+            if isinstance(props.get(axis), dict) and "enum" not in props[axis]:
+                props[axis] = {"$ref": "#/$defs/int"}
+        for text_key in ("goal", "say", "memory"):
+            if text_key in props:
+                props[text_key] = {"$ref": "#/$defs/s"}
+        if "waypoint" in props:
+            props["waypoint"] = {"$ref": "#/$defs/w"}
+        if "plan" in props:
+            props["plan"] = {"$ref": "#/$defs/p"}
+    return {"$defs": defs, "oneOf": branches}
 
 
 def validate_action(decision, observation):
@@ -1034,7 +1058,11 @@ class Brain:
     def prompt_bytes(self, value):
         if self.profile is None:
             self.profile = {}
-        self.profile["prompt_bytes"] = int(value)
+        val = int(value)
+        self.profile["prompt_bytes"] = val
+        roles = self.profile.get("roles")
+        if isinstance(roles, dict) and isinstance(roles.get("actor"), dict):
+            roles["actor"]["prompt_bytes"] = val
 
     @property
     def v2_step_queue(self):
@@ -1241,6 +1269,8 @@ class Brain:
             self.thinking = profile.get("thinking")
             if hasattr(self, "pipeline") and self.pipeline:
                 self.pipeline.profile = profile
+            if hasattr(self, "orchestrator") and self.orchestrator and hasattr(self.orchestrator, "optimizer"):
+                self.orchestrator.optimizer.align_with_profile(profile, keep_alive=self.keep_alive)
             if self.rag and profile.get("rag_embed_model") and not self._rag_embed_model_override:
                 self.rag.set_embed_model(profile["rag_embed_model"])
             LOG.info(modelprofile.format_startup_log(profile))
@@ -1272,7 +1302,134 @@ class Brain:
         self._save_profile(profile)
         return profile
 
-    def _update_live_metrics(self, profile, prompt_byte_len, payload):
+    @staticmethod
+    def _is_context_too_large_error(err_text):
+        low = str(err_text or "").lower()
+        return any(tok in low for tok in (
+            "exceeds the context", "context length", "too large for model",
+            "context size", "prompt is too long", "input length exceeds",
+            "too many tokens", "context window", "exceeds maximum context",
+            "kv cache", "num_ctx",
+        ))
+
+    @staticmethod
+    def _is_vram_oom_error(err_text):
+        low = str(err_text or "").lower()
+        return any(tok in low for tok in (
+            "out of memory", "cuda error", "cublas", "failed to allocate",
+            "not enough memory", "unable to allocate", "vram", "cuda out of memory",
+            "ggml_cuda", "memory layout cannot be allocated",
+        ))
+
+    def _recompute_profile_for_context(self, profile, new_ctx, bpt=None):
+        trained = int(profile.get("trained_context") or new_ctx)
+        min_ctx = max(512, min(modelprofile.MIN_CONTEXT, trained))
+        new_ctx = max(min_ctx, min(int(new_ctx), trained, modelprofile.MAX_CONTEXT))
+        cur_bpt = max(1.8, min(5.5, float(
+            bpt if bpt is not None else (profile.get("bytes_per_token") or modelprofile.BYTES_PER_TOKEN)
+        )))
+        profile["context"] = new_ctx
+        profile.setdefault("options", {})["num_ctx"] = new_ctx
+        profile["bytes_per_token"] = round(cur_bpt, 3)
+        actor_tok = min(int(profile.get("actor_tokens") or 512), max(256, new_ctx // 2))
+        plan_tok = min(int(profile.get("plan_tokens") or 1024), max(256, new_ctx // 2))
+        profile["actor_tokens"] = actor_tok
+        profile["plan_tokens"] = plan_tok
+        vision_rsv = modelprofile.VISION_RESERVE_TOKENS if profile.get("vision_enabled") else 0
+        safety = max(modelprofile.TEMPLATE_TOKENS, min(1024, new_ctx // 16)) + vision_rsv
+        strat_safety = max(modelprofile.TEMPLATE_TOKENS, min(1024, new_ctx // 16))
+        total_out = max(actor_tok, plan_tok)
+        p_tok = max(512, new_ctx - total_out - safety)
+        p_bytes = int(min(modelprofile.PROMPT_BYTES_CAP, max(modelprofile.PROMPT_BYTES_MIN, p_tok * cur_bpt)))
+        profile["safety_margin_tokens"] = safety
+        profile["prompt_tokens"] = p_tok
+        profile["prompt_bytes"] = p_bytes
+        profile["trim_scale"] = round(max(0.5, min(3.0, p_tok / 5700.0)), 2)
+        profile["compact_prompt_threshold_tokens"] = max(1800, min(4096, int(new_ctx * 0.25)))
+        roles = profile.get("roles")
+        if isinstance(roles, dict):
+            if isinstance(roles.get("actor"), dict):
+                a_out = min(int(roles["actor"].get("num_predict") or actor_tok), max(256, new_ctx // 2))
+                a_ptok = max(512, new_ctx - a_out - safety)
+                roles["actor"]["num_ctx"] = new_ctx
+                roles["actor"]["num_predict"] = a_out
+                roles["actor"]["prompt_tokens"] = a_ptok
+                roles["actor"]["prompt_bytes"] = int(min(
+                    modelprofile.PROMPT_BYTES_CAP, max(modelprofile.PROMPT_BYTES_MIN, a_ptok * cur_bpt)
+                ))
+            if isinstance(roles.get("strategist"), dict):
+                s_out = min(int(roles["strategist"].get("num_predict") or plan_tok), max(256, new_ctx // 2))
+                s_ptok = max(512, new_ctx - s_out - strat_safety)
+                roles["strategist"]["num_ctx"] = new_ctx
+                roles["strategist"]["num_predict"] = s_out
+                roles["strategist"]["prompt_tokens"] = s_ptok
+                roles["strategist"]["prompt_bytes"] = int(min(
+                    modelprofile.PROMPT_BYTES_CAP, max(modelprofile.PROMPT_BYTES_MIN, s_ptok * cur_bpt)
+                ))
+        if hasattr(self, "orchestrator") and self.orchestrator and hasattr(self.orchestrator, "optimizer"):
+            self.orchestrator.optimizer.align_with_profile(profile, keep_alive=self.keep_alive)
+        self._save_profile(profile)
+        return profile
+
+    @staticmethod
+    def _compact_messages_to_budget(messages, schema_bytes, target_budget, drop_images=False):
+        msgs = copy.deepcopy(messages)
+        if drop_images:
+            for m in msgs:
+                if isinstance(m, dict):
+                    m.pop("images", None)
+        if len(compact(msgs).encode()) + schema_bytes <= target_budget:
+            return msgs
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            if msgs[0].get("content") == SYSTEM:
+                msgs[0]["content"] = SYSTEM_COMPACT
+            elif msgs[0].get("content") == PLAN_SYSTEM:
+                msgs[0]["content"] = PLAN_SYSTEM_COMPACT
+        if len(compact(msgs).encode()) + schema_bytes <= target_budget:
+            return msgs
+        # Trim the first user JSON snapshot progressively if present.
+        user_idx = next((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"), None)
+        if user_idx is not None and isinstance(msgs[user_idx].get("content"), str):
+            try:
+                snap = json.loads(msgs[user_idx]["content"])
+            except ValueError:
+                snap = None
+            if isinstance(snap, dict):
+                drop_order = (
+                    "retrieved_knowledge", "example_skills", "skill_programs", "active_tools",
+                    "seeing", "sight", "listening", "hearing", "doing", "lfm_omni_synthesis",
+                    "terrain", "diagnosis", "milestones", "crafting", "visible_tree",
+                    "nearby_blocks", "entities", "recent_actions", "observed_lessons",
+                    "memory_events", "knowledge", "waypoints", "remembered_resources",
+                    "my_notes", "my_placed_blocks", "my_placed_totals", "v2_curriculum",
+                    "strategy", "strategy_error", "previous_strategy_error",
+                    "lookup", "blocked_actions", "inventory_change", "strategist_status",
+                    "smeltable", "trades", "placeable", "last_result", "craftable",
+                    "discovered_items", "biome", "dimension", "weather", "air", "on_ground", "in_water", "time",
+                )
+                for key in drop_order:
+                    if key in snap:
+                        snap.pop(key, None)
+                        msgs[user_idx]["content"] = compact(snap)
+                        if len(compact(msgs).encode()) + schema_bytes <= target_budget:
+                            return msgs
+                if isinstance(snap.get("saved_goal"), str) and len(snap["saved_goal"]) > 80:
+                    snap["saved_goal"] = snap["saved_goal"][:80]
+                    msgs[user_idx]["content"] = compact(snap)
+        # If extra repair turns remain and we are still over budget, trim assistant content.
+        if len(msgs) > 2 and len(compact(msgs).encode()) + schema_bytes > target_budget:
+            for m in msgs[2:]:
+                if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("content"), str):
+                    try:
+                        parsed = json.loads(m["content"])
+                        if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
+                            parsed["code"] = parsed["code"][:512]
+                            m["content"] = compact(parsed)
+                    except ValueError:
+                        m["content"] = m["content"][:512]
+        return msgs
+
+    def _update_live_metrics(self, profile, prompt_byte_len, payload, role="actor"):
         p_tok = payload.get("prompt_eval_count")
         p_dur = payload.get("prompt_eval_duration")
         g_tok = payload.get("eval_count")
@@ -1280,9 +1437,16 @@ class Brain:
         if not (isinstance(p_tok, int) and p_tok > 20 and isinstance(p_dur, int) and p_dur > 0
                 and isinstance(g_tok, int) and g_tok > 0 and isinstance(g_dur, int) and g_dur > 0):
             return
-        measured_bpt = max(2.5, min(5.5, prompt_byte_len / p_tok))
+        measured_bpt = max(1.8, min(5.5, prompt_byte_len / p_tok))
         old_bpt = float(profile.get("bytes_per_token") or modelprofile.BYTES_PER_TOKEN)
         new_bpt = round(0.7 * old_bpt + 0.3 * measured_bpt, 3)
+        num_ctx = int((profile.get("options") or {}).get("num_ctx") or profile.get("context") or 0)
+        if num_ctx > 0 and (p_tok >= int(num_ctx * 0.90) or (p_tok + g_tok) >= int(num_ctx * 0.96)):
+            LOG.warning(
+                "role=%s approaching context limit (prompt=%d + gen=%d / num_ctx=%d); tightening prompt budget",
+                role, p_tok, g_tok, num_ctx,
+            )
+            new_bpt = round(max(1.8, min(new_bpt, old_bpt * 0.85)), 3)
         profile["bytes_per_token"] = new_bpt
         if "prompt_tokens" in profile:
             new_pb = int(min(
@@ -1471,7 +1635,46 @@ class Brain:
         if gate is not None:
             gate.acquire(priority=priority, timeout=timeout)
         try:
-            payload = _send_ollama(request)
+            try:
+                payload = _send_ollama(request)
+            except OSError as exc:
+                err_str = str(exc)
+                is_vram = self._is_vram_oom_error(err_str)
+                is_ctx = self._is_context_too_large_error(err_str)
+                if not (is_vram or is_ctx) or (timeout - (time.monotonic() - started)) <= 2.0:
+                    raise
+                cur_ctx = int((request.get("options") or {}).get("num_ctx") or profile.get("context") or CONTEXT)
+                min_ctx = max(512, min(modelprofile.MIN_CONTEXT, int(profile.get("trained_context") or modelprofile.MIN_CONTEXT)))
+                old_bpt = float(profile.get("bytes_per_token") or modelprofile.BYTES_PER_TOKEN)
+                new_ctx = cur_ctx
+                new_bpt = old_bpt
+                if is_vram and cur_ctx > min_ctx:
+                    new_ctx = max(min_ctx, cur_ctx // 2)
+                    LOG.warning("role=%s hit VRAM/OOM error at num_ctx=%d; stepping down to num_ctx=%d and retrying once",
+                                role, cur_ctx, new_ctx)
+                elif is_ctx:
+                    new_bpt = round(max(1.8, old_bpt * 0.75), 3)
+                    if cur_ctx > min_ctx and any(k in err_str.lower() for k in ("num_ctx", "kv", "too large for model")):
+                        new_ctx = max(min_ctx, cur_ctx // 2)
+                    LOG.warning(
+                        "role=%s hit context-too-large error (%s); adjusting ctx=%d->%d bpt=%.2f->%.2f and retrying once",
+                        role, err_str[:120], cur_ctx, new_ctx, old_bpt, new_bpt,
+                    )
+                else:
+                    raise
+                self._recompute_profile_for_context(profile, new_ctx, bpt=new_bpt)
+                retry_budget = self.role_prompt_bytes(role)
+                if is_ctx:
+                    retry_budget = max(
+                        modelprofile.PROMPT_BYTES_MIN,
+                        min(retry_budget, int((msg_bytes + schema_bytes) * 0.70)),
+                    )
+                retry_msgs = self._compact_messages_to_budget(msgs, schema_bytes, retry_budget, drop_images=True)
+                retry_opts = dict(request["options"], num_ctx=new_ctx, num_predict=min(output, max(256, new_ctx // 2)))
+                retry_req = dict(request, messages=retry_msgs, options=retry_opts)
+                payload = _send_ollama(retry_req)
+                request = retry_req
+                msg_bytes = len(compact(retry_msgs).encode())
             if payload.get("done_reason") == "length" and request.get("think") and (timeout - (time.monotonic() - started)) > 3.0:
                 non_think_cap = max(384, min(1024, output))
                 LOG.warning("role=%s exhausted num_predict=%s while thinking; retrying with think=False (num_predict=%s)",
@@ -1493,7 +1696,7 @@ class Brain:
                         profile["plan_tokens"] = non_think_cap
             if payload.get("done_reason") == "length":
                 raise ValueError("Model exhausted output budget; refusing partial response")
-            self._update_live_metrics(profile, msg_bytes, payload)
+            self._update_live_metrics(profile, msg_bytes, payload, role=role)
             LOG.info("role=%s prompt_tokens=%s cached=%s generated_tokens=%s elapsed=%.2fs prompt_tps=%s gen_tps=%s", role,
                      payload.get("prompt_eval_count"), payload.get("prompt_eval_cached_count", "-"),
                      payload.get("eval_count"), time.monotonic() - started,
@@ -1513,14 +1716,29 @@ class Brain:
         if error and not (planner_mode == "idle_only" and self._active_actor_inferences > 0):
             # One focused repair: show the model its own code plus the exact validator message.
             LOG.info("Asking strategist to repair its skill once: %s", error)
+            plan_budget = self.role_prompt_bytes("strategist")
+            plan_schema_bytes = len(compact(PLAN_SCHEMA).encode())
+            repair_prompt = (
+                f"Your skill code was REJECTED by the validator: {error}\n"
+                "Rewrite it in the restricted skill language: one def skill():, only local variables, "
+                "if/elif/else, return, comparisons, and/or/not, integer +/-, and the listed helpers. "
+                "No loops, imports, lists, indexing, attributes, f-strings, or other functions. "
+                "count() reads INVENTORY; drops() checks items on the ground. Return the same JSON fields."
+            )
             repair = messages + [
                 {"role": "assistant", "content": compact(dict(value, code=rejected))},
-                {"role": "user", "content": (
-                    f"Your skill code was REJECTED by the validator: {error}\n"
-                    "Rewrite it in the restricted skill language: one def skill():, only local variables, "
-                    "if/elif/else, return, comparisons, and/or/not, integer +/-, and the listed helpers. "
-                    "No loops, imports, lists, indexing, attributes, f-strings, or other functions. "
-                    "count() reads INVENTORY; drops() checks items on the ground. Return the same JSON fields.")}]
+                {"role": "user", "content": repair_prompt},
+            ]
+            if len(compact(repair).encode()) + plan_schema_bytes > plan_budget:
+                for cap in (2048, 1024, 512):
+                    repair = messages + [
+                        {"role": "assistant", "content": compact(dict(value, code=rejected[:cap]))},
+                        {"role": "user", "content": repair_prompt},
+                    ]
+                    if len(compact(repair).encode()) + plan_schema_bytes <= plan_budget:
+                        break
+            if len(compact(repair).encode()) + plan_schema_bytes > plan_budget:
+                repair = self._compact_messages_to_budget(repair, plan_schema_bytes, plan_budget)
             try:
                 repaired = self.check_plan(self.inference(repair, PLAN_SCHEMA, "strategist", timeout=self.plan_timeout))
                 error = repaired.pop("code_error", "")
@@ -1676,8 +1894,8 @@ class Brain:
             snapshot, top_k=2, ollama=self.ollama
         )
         snapshot["previous_strategy_error"] = self.strategy_error
-        list_fields = ("skill_programs", "example_skills", "nearby_blocks", "entities", "observed_lessons",
-                       "recent_actions", "memory_events", "knowledge", "remembered_resources",
+        list_fields = ("skill_programs", "example_skills", "retrieved_knowledge", "nearby_blocks", "entities",
+                       "observed_lessons", "recent_actions", "memory_events", "knowledge", "remembered_resources",
                        "my_placed_blocks", "craftable", "lookup", "waypoints", "my_notes")
         cap = _scaled_count(6, scale, low=2, high=20)
         for fname in list_fields:
@@ -1701,11 +1919,11 @@ class Brain:
                     snapshot["diagnosis"].pop("risk_policy", None)
                 if "terrain" in snapshot and isinstance(snapshot["terrain"], dict):
                     snapshot["terrain"].pop("exits", None)
-                snapshot.pop("strategy", None)
-                snapshot.pop("strategy_error", None)
-                snapshot.pop("previous_strategy_error", None)
-                snapshot.pop("my_placed_totals", None)
-                if self.prompt_tokens < self.compact_threshold_tokens and system != PLAN_SYSTEM_COMPACT:
+                for key in ("strategy", "strategy_error", "previous_strategy_error", "my_placed_totals",
+                            "retrieved_knowledge", "active_tools", "seeing", "sight", "listening",
+                            "hearing", "doing", "visible_tree", "v2_curriculum", "lfm_omni_synthesis"):
+                    snapshot.pop(key, None)
+                if system != PLAN_SYSTEM_COMPACT:
                     system = PLAN_SYSTEM_COMPACT
                     continue
                 plan_messages = [{"role": "system", "content": system},
@@ -2014,6 +2232,11 @@ class Brain:
              "observed_lessons": 0, "recent_actions": 0, "chat": 1, "memory_events": 0,
              "knowledge": 0, "remembered_resources": 0, "my_notes": 0, "my_placed_blocks": 0,
              "waypoints": 0, "retrieved_knowledge": 0},
+            # Stage 6: Survival-essentials-only fallback for tight 4096 contexts
+            {"nearby_blocks": 0, "craftable": 0, "entities": 0, "lookup": 0,
+             "observed_lessons": 0, "recent_actions": 0, "chat": 1, "memory_events": 0,
+             "knowledge": 0, "remembered_resources": 0, "my_notes": 0, "my_placed_blocks": 0,
+             "waypoints": 0, "retrieved_knowledge": 0},
         ]
 
         system_prompt = SYSTEM_COMPACT if self.prompt_tokens < self.compact_threshold_tokens else SYSTEM
@@ -2075,6 +2298,17 @@ class Brain:
                                       "lookup", "blocked_actions", "inventory_change", "strategist_status",
                                       "smeltable", "trades"):
                     context.pop(non_essential, None)
+                system_prompt = SYSTEM_COMPACT
+            elif stage_idx == 6:
+                for extra_key in ("v2_curriculum", "discovered_items", "biome", "dimension",
+                                  "weather", "air", "on_ground", "in_water", "time"):
+                    context.pop(extra_key, None)
+                if isinstance(context.get("saved_goal"), str) and len(context["saved_goal"]) > 80:
+                    context["saved_goal"] = context["saved_goal"][:80]
+                if isinstance(context.get("correction"), str) and len(context["correction"]) > 120:
+                    context["correction"] = context["correction"][:120]
+                if isinstance(context.get("chat"), list):
+                    context["chat"] = [str(c)[:120] for c in context["chat"][:1]]
                 system_prompt = SYSTEM_COMPACT
 
             while True:

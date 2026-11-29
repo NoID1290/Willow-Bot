@@ -111,9 +111,8 @@ public final class OllamaService {
                 } catch (Exception ignored) {}
             });
         }
-        if (isLfmFamily(model)) {
-            preloadLfmFamily();
-        }
+        // Never preload all 6 LFM family models unconditionally here: on <=16 GiB GPUs that allocates ~26 GiB
+        // VRAM and evicts the active model. Single-model preload above (or Python autotune) sizes num_ctx safely.
     }
 
     public static boolean isLfmFamily(String model) {
@@ -122,14 +121,17 @@ public final class OllamaService {
         return lower.contains("lfm") || lower.contains("d1");
     }
 
-    /** Concurrently preloads the entire LFM3 family so all models run simultaneously. */
+    /** Concurrently preloads the entire LFM3 family (only safe on >=24 GiB VRAM GPUs). */
     public void preloadLfmFamily() {
         for (String familyModel : LFM_FAMILY_MODELS) {
             Thread.startVirtualThread(() -> {
                 try (var http = client()) {
                     JsonObject request = new JsonObject();
                     request.addProperty("model", familyModel);
-                    request.addProperty("keep_alive", "24h");
+                    request.addProperty("keep_alive", "15m");
+                    JsonObject options = new JsonObject();
+                    options.addProperty("num_ctx", 4096);
+                    request.add("options", options);
                     http.send(HttpRequest.newBuilder(base.resolve("/api/generate"))
                             .timeout(Duration.ofSeconds(120)).header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(request.toString())).build(),

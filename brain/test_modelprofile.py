@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import modelprofile
 
@@ -280,6 +281,142 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual(strat["prompt_bytes"], int(min(modelprofile.PROMPT_BYTES_CAP, strat["prompt_tokens"] * bpt)))
         self.assertLessEqual(actor["prompt_tokens"] + actor["num_predict"], actor["num_ctx"])
         self.assertLessEqual(strat["prompt_tokens"] + strat["num_predict"], strat["num_ctx"])
+
+    def test_embedding_model_with_tools_capability_is_rejected(self):
+        qwen_embed = {
+            "capabilities": ["tools", "thinking", "embedding"],
+            "details": {"family": "qwen3", "parameter_size": "0.6B"},
+            "model_info": {"general.architecture": "qwen3", "qwen3.context_length": 32768},
+        }
+        with self.assertRaises(ValueError):
+            modelprofile.build("qwen3-embedding:0.6b", qwen_embed)
+
+    def test_swa_budget_small_trained_context_and_4k_thinking_budget(self):
+        # Real gemma4:12b has 40 SWA layers (~320 MiB fixed) + 8 full layers (16 KiB/tok).
+        # With 408 MiB free KV budget, 408 - 320 = 88 MiB left for full KV -> must step down to 4096 (64 MiB).
+        pattern = [True, True, True, True, True, False] * 8
+        kv_heads = [8, 8, 8, 8, 8, 1] * 8
+        gemma_real = {
+            "capabilities": ["completion", "vision", "tools", "thinking"],
+            "details": {"family": "gemma4", "parameter_size": "12B", "quantization_level": "Q4_K_M"},
+            "model_info": {
+                "general.architecture": "gemma4",
+                "gemma4.context_length": 262144,
+                "gemma4.block_count": 48,
+                "gemma4.attention.head_count": 16,
+                "gemma4.attention.head_count_kv": kv_heads,
+                "gemma4.attention.key_length": 512,
+                "gemma4.attention.value_length": 512,
+                "gemma4.attention.key_length_swa": 256,
+                "gemma4.attention.value_length_swa": 256,
+                "gemma4.attention.sliding_window": 1024,
+                "gemma4.attention.sliding_window_pattern": pattern,
+                "gemma4.embedding_length": 3840,
+            },
+        }
+        hw = {
+            "preset": "rtx4070ti_5800x3d",
+            "vram_total_mib": 12282,
+            "vram_used_mib": 1315,
+            "model_weights_mib": 7650,
+            "cpu_cores": 8,
+            "num_thread": 6,
+        }
+        prof = modelprofile.build("gemma4:12b", gemma_real, hardware=hw)
+        self.assertEqual(prof["context"], 4096, "SWA 320 MiB fixed KV leaves 88 MiB -> must fit at 4096")
+        self.assertGreaterEqual(prof["prompt_bytes"], modelprofile.PROMPT_BYTES_MIN)
+
+        # Model with trained_context < 4096 must NOT be clamped up past its trained length.
+        tiny_show = {
+            "capabilities": ["completion"],
+            "model_info": {"general.architecture": "llama", "llama.context_length": 2048, "llama.block_count": 16},
+        }
+        tiny_prof = modelprofile.build("tiny:1b", tiny_show, hardware=dict(hw, model_weights_mib=1024))
+        self.assertEqual(tiny_prof["context"], 2048)
+
+    def test_autotune_live_vram_fit_stepdown_and_fresh_hardware_dicts(self):
+        # detect_hardware must not hand back a shared cached dict whose mutation corrupts later reads.
+        hw1 = modelprofile.detect_hardware()
+        hw1["model_weights_mib"] = 999999
+        hw2 = modelprofile.detect_hardware()
+        self.assertNotIn("model_weights_mib", hw2)
+
+        granite_show = {
+            "capabilities": ["completion", "tools", "thinking"],
+            "details": {"family": "granite", "parameter_size": "8B", "quantization_level": "Q4_K_M"},
+            "model_info": {
+                "general.architecture": "granite",
+                "granite.context_length": 131072,
+                "granite.block_count": 40,
+                "granite.attention.head_count": 32,
+                "granite.attention.head_count_kv": 8,
+                "granite.embedding_length": 4096,
+            },
+        }
+        fake_hw = {
+            "preset": "rtx4070ti_5800x3d",
+            "gpu_name": "NVIDIA GeForce RTX 4070 Ti",
+            "gpu_source": "nvml",
+            "vram_total_mib": 12282,
+            "vram_used_mib": 1315,
+            "vram_free_mib": 10967,
+            "ram_total_mib": 64205,
+            "cpu_model": "AMD Ryzen 7 5800X3D",
+            "cpu_cores": 8,
+            "cpu_threads": 16,
+            "num_thread": 6,
+        }
+
+        # Case 1: GPU spill + slow prompt_tps at 16384 -> steps down to 8192 cleanly.
+        tried_ctxs = []
+
+        def fake_warm(model, ollama="http://127.0.0.1:11434", context=16384, num_thread=6, timeout=120):
+            tried_ctxs.append(context)
+            return 28.0 if context > 8192 else 2.4
+
+        def fake_bench(model, ollama="http://127.0.0.1:11434", show=None, context=16384, num_thread=6, timeout=30):
+            return {
+                "prompt_tps": 25.1 if context > 8192 else 1671.2,
+                "gen_tps": 65.8,
+                "bytes_per_token": 3.19,
+                "model_weights_mib": 5100,
+                "ps_vram_mib": 6386,
+                "source": "ollama_live_benchmark",
+            }
+
+        def fake_ps(model, ollama="http://127.0.0.1:11434", timeout=3):
+            if tried_ctxs[-1] > 8192:
+                return {"size_mib": 7682, "size_vram_mib": 5600, "gpu_ratio": 0.729, "context_length": 16384}
+            return {"size_mib": 6386, "size_vram_mib": 6386, "gpu_ratio": 1.0, "context_length": 8192}
+
+        with (
+            patch.object(modelprofile, "detect_hardware", side_effect=lambda: dict(fake_hw)),
+            patch.object(modelprofile, "fetch_model_weights_mib", return_value=(5100, 0, "ollama_tags")),
+            patch.object(modelprofile, "warm_load", side_effect=fake_warm),
+            patch.object(modelprofile, "benchmark_model", side_effect=fake_bench),
+            patch.object(modelprofile, "fetch_ps_model_info", side_effect=fake_ps),
+        ):
+            prof = modelprofile.autotune("granite4.2:8b", show=granite_show, run_benchmark=True)
+        self.assertEqual(tried_ctxs, [16384, 8192])
+        self.assertEqual(prof["context"], 8192)
+        self.assertEqual(prof["options"]["num_ctx"], 8192)
+
+        # Case 2: Ollama runner clamps context_length below requested even with user contextLength setting.
+        with (
+            patch.object(modelprofile, "detect_hardware", side_effect=lambda: dict(fake_hw)),
+            patch.object(modelprofile, "fetch_model_weights_mib", return_value=(5100, 0, "ollama_tags")),
+            patch.object(modelprofile, "warm_load", return_value=2.0),
+            patch.object(modelprofile, "benchmark_model", side_effect=fake_bench),
+            patch.object(
+                modelprofile,
+                "fetch_ps_model_info",
+                return_value={"size_mib": 5900, "size_vram_mib": 5900, "gpu_ratio": 1.0, "context_length": 4096},
+            ),
+        ):
+            clamped = modelprofile.autotune(
+                "granite4.2:8b", settings={"contextLength": 16384}, show=granite_show, run_benchmark=True
+            )
+        self.assertEqual(clamped["context"], 4096)
 
 
 if __name__ == "__main__":
